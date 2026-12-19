@@ -1217,6 +1217,8 @@ mod tests {
     #[test]
     fn archive_stem_handles_compound_suffixes_and_reserved_names() {
         assert_eq!(archive_stem(Path::new("/tmp/보고서.tar.gz")), "보고서");
+        assert_eq!(archive_stem(Path::new("/tmp/사진.7z")), "사진");
+        #[cfg(windows)]
         assert_eq!(archive_stem(Path::new("C:\\temp\\사진.7z")), "사진");
         assert_eq!(archive_stem(Path::new("x.TGZ")), "x");
         assert_eq!(archive_stem(Path::new("data.tar.zst")), "data");
