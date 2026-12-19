@@ -50,6 +50,7 @@ fn manifest(
 pub fn verify_sources(
     sources: &[PathBuf],
     archive: &Path,
+    password: Option<&str>,
     cancel: &AtomicBool,
     emit: &(dyn Fn(Progress) + Sync),
 ) -> Result<()> {
@@ -57,10 +58,11 @@ pub fn verify_sources(
     let out = formats::extract(
         archive,
         temp.path(),
-        None,
+        password,
         2048 * 1024 * 1024 * 1024,
         cancel,
         emit,
+        crate::archive::Placement::Separate,
     )?;
     let saved = manifest(&[PathBuf::from(out.path)], false)?;
     let current = manifest(sources, true)?;
@@ -72,10 +74,11 @@ pub fn verify_sources(
 pub fn verify_then_trash(
     sources: &[PathBuf],
     archive: &Path,
+    password: Option<&str>,
     cancel: &AtomicBool,
     emit: &(dyn Fn(Progress) + Sync),
 ) -> Result<()> {
-    verify_sources(sources, archive, cancel, emit)?;
+    verify_sources(sources, archive, password, cancel, emit)?;
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("원본 정리를 취소했습니다.".into());
     }
@@ -119,8 +122,9 @@ mod tests {
         let cancel = AtomicBool::new(false);
         crate::archive::create(std::slice::from_ref(&source), &output, 1, &cancel, &|_| {})
             .unwrap();
-        verify_sources(std::slice::from_ref(&source), &output, &cancel, &|_| {}).unwrap();
+        verify_sources(std::slice::from_ref(&source), &output, None, &cancel, &|_| {})
+            .unwrap();
         fs::write(&source, "modified").unwrap();
-        assert!(verify_sources(&[source], &output, &cancel, &|_| {}).is_err());
+        assert!(verify_sources(&[source], &output, None, &cancel, &|_| {}).is_err());
     }
 }

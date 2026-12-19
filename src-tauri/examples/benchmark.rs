@@ -12,6 +12,7 @@ fn main() {
         20 * 1024 * 1024 * 1024,
         &AtomicBool::new(false),
         &|_| {},
+        dalzip_lib::archive::Placement::Separate,
     ) {
         Ok(out) => println!(
             "{}\t{}\t{}\t{}",

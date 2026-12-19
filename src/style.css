@@ -11,3 +11,10 @@
 .update-dialog { max-width: 560px; }
 .update-notes { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; max-height: 200px; overflow: auto; color: #b9c8dd; }
 .update-status { color: #91d7ff; }
+.password-option { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; padding: 0 0 20px; border-bottom: 1px solid var(--line); }
+.password-option label { display: flex; flex-direction: column; gap: 10px; color: #8da4c3; font-size: 11px; }
+.password-option label span { color: #5f7a9f; font-size: 10px; }
+.password-option input { width: 320px; background: #151e31; border: 1px solid var(--line); border-radius: 10px; padding: 11px 13px; font-size: 12px; color: inherit; outline: none; }
+.password-option input:focus { border-color: #7ca8ec; }
+.password-option input:disabled { opacity: .45; }
+.password-option p { margin: 0; max-width: 360px; text-align: right; line-height: 1.7; }

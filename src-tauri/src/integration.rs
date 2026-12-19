@@ -261,6 +261,27 @@ pub fn shell_settings(app: tauri::AppHandle) -> Result<String, String> {
             "MultiSelectModel",
             "Player",
         )?;
+        let extract_to_clsid = "{627ED496-2F22-459E-A0EC-D2459E46C193}";
+        registry(
+            &format!("Software\\Classes\\CLSID\\{extract_to_clsid}\\InprocServer32"),
+            "",
+            &dll.to_string_lossy(),
+        )?;
+        registry(
+            &format!("Software\\Classes\\CLSID\\{extract_to_clsid}\\InprocServer32"),
+            "ThreadingModel",
+            "Apartment",
+        )?;
+        registry(
+            "Software\\Classes\\*\\shell\\DalZipExtractTo",
+            "ExplorerCommandHandler",
+            extract_to_clsid,
+        )?;
+        registry(
+            "Software\\Classes\\*\\shell\\DalZipExtractTo",
+            "MultiSelectModel",
+            "Player",
+        )?;
         for class in ["*", "Directory"] {
             let key = format!("Software\\Classes\\{class}\\shell\\DalZip");
             registry(&key, "ExplorerCommandHandler", clsid)?;

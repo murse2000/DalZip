@@ -1,6 +1,6 @@
 use crate::archive::{
-    self, err, safe_name, validate_paths, Entry, Info, Outcome, Progress, Result, Task, BUFFER,
-    MAX_ENTRIES,
+    self, err, safe_name, validate_paths, Entry, Info, Outcome, Placement, Progress, Result, Task,
+    BUFFER, MAX_ENTRIES,
 };
 use std::{
     fs::{self, File},
@@ -118,6 +118,7 @@ fn check_entries(entries: &[Entry], limit: u64) -> Result<u64> {
     Ok(total)
 }
 pub fn inspect(path: &Path, password: Option<&str>, limit: u64) -> Result<Info> {
+    let password = password.filter(|value| !value.is_empty());
     let format = kind(path);
     if format == "zip" || format == "zipx" {
         return archive::inspect(path);
@@ -305,18 +306,17 @@ pub fn extract(
     limit: u64,
     cancel: &AtomicBool,
     emit: &(dyn Fn(Progress) + Sync),
+    placement: Placement,
 ) -> Result<Outcome> {
     let format = kind(path);
+    let password = password.filter(|value| !value.is_empty());
     if format == "zip" || format == "zipx" {
-        return archive::extract(path, destination, password, limit, cancel, emit);
+        return archive::extract(path, destination, password, limit, cancel, emit, placement);
     }
     let start = Instant::now();
     let info = inspect(path, password, limit)?;
     let parent = destination.canonicalize().map_err(err)?;
-    let stem = path
-        .file_stem()
-        .and_then(|v| v.to_str())
-        .unwrap_or("Archive");
+    let stem = archive::archive_stem(path);
     let prefix = format!(
         "{}-",
         stem.chars()
@@ -326,14 +326,17 @@ pub fn extract(
     );
     let staging = tempfile::Builder::new()
         .prefix(&prefix)
-        .tempdir_in(parent)
+        .tempdir_in(&parent)
         .map_err(err)?;
     let mut sink = Sink::new(staging.path(), info.total_size, limit, cancel, emit);
     match format.as_str() {
         "7z" => {
+            if password.is_none() && info.entries.iter().any(|entry| entry.encrypted) {
+                return Err("PASSWORD_REQUIRED".into());
+            }
             let mut reader = sevenz_rust2::ArchiveReader::open(path, password.unwrap_or("").into())
                 .map_err(sz_error)?;
-            reader.set_thread_count(4);
+            reader.set_thread_count(archive::thread_count() as u32);
             reader
                 .for_each_entries(|entry, data| {
                     let entry = seven_entry(entry).map_err(io::Error::other)?;
@@ -378,9 +381,10 @@ pub fn extract(
     let bytes = sink.bytes;
     let files = sink.files;
     drop(sink);
+    let result = archive::publish(staging, &parent, placement, &stem)?;
     Ok(Outcome {
         warning: None,
-        path: staging.keep().to_string_lossy().into(),
+        path: result.to_string_lossy().into(),
         bytes,
         files,
         seconds: start.elapsed().as_secs_f64(),
@@ -411,18 +415,28 @@ pub fn write_archive(
     format: &str,
     level: i64,
     task: &Task<'_>,
+    password: Option<&str>,
 ) -> Result<()> {
     if format == "7z" {
         let mut writer = sevenz_rust2::ArchiveWriter::new(BufWriter::with_capacity(BUFFER, output))
             .map_err(err)?;
-        writer.set_content_methods(vec![if level == 0 {
+        let mut methods: Vec<sevenz_rust2::EncoderConfiguration> = Vec::new();
+        if let Some(password) = password {
+            methods.push(
+                sevenz_rust2::encoder_options::AesEncoderOptions::new(password.into()).into(),
+            );
+            // ZIP처럼 파일 목록은 보이고 내용만 AES로 보호합니다.
+            writer.set_encrypt_header(false);
+        }
+        methods.push(if level == 0 {
             sevenz_rust2::EncoderMethod::COPY.into()
         } else {
             sevenz_rust2::EncoderConfiguration::new(sevenz_rust2::EncoderMethod::LZMA2)
                 .with_options(sevenz_rust2::encoder_options::EncoderOptions::Lzma2(
                     sevenz_rust2::encoder_options::Lzma2Options::from_level(level as u32),
                 ))
-        }]);
+        });
+        writer.set_content_methods(methods);
         for (path, name, directory, size) in items {
             task.check()?;
             let entry = sevenz_rust2::ArchiveEntry::from_path(path, name.clone());
@@ -492,13 +506,23 @@ mod tests {
                 &output,
                 1,
                 format,
+                None,
                 &cancel,
                 &|_| {},
             )
             .unwrap();
             let info = inspect(&output, None, 1 << 20).unwrap();
             assert_eq!(info.entries.len(), 3);
-            let result = extract(&output, temp.path(), None, 1 << 20, &cancel, &|_| {}).unwrap();
+            let result = extract(
+                &output,
+                temp.path(),
+                None,
+                1 << 20,
+                &cancel,
+                &|_| {},
+                Placement::Separate,
+            )
+            .unwrap();
             assert_eq!(
                 fs::read(Path::new(&result.path).join("한글 원본/data.txt")).unwrap(),
                 b"DalZip round trip\n"
@@ -506,11 +530,188 @@ mod tests {
             crate::verification::verify_sources(
                 std::slice::from_ref(&source),
                 &output,
+                None,
                 &cancel,
                 &|_| {},
             )
             .unwrap();
         }
+    }
+    #[test]
+    fn encrypted_zip_and_sevenz_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("비밀자료");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("a.txt"), "암호 걸린 내용 ".repeat(2000)).unwrap();
+        fs::write(source.join("b.txt"), b"second file").unwrap();
+        fs::write(source.join("photo.jpg"), vec![3u8; 8192]).unwrap();
+        let cancel = AtomicBool::new(false);
+        for (format, level) in [("zip", 1), ("zip", 0), ("7z", 1), ("7z", 0)] {
+            let output = temp.path().join(format!("secret-{format}-{level}.{format}"));
+            archive::create_as(
+                std::slice::from_ref(&source),
+                &output,
+                level,
+                format,
+                Some("달베어-암호"),
+                &cancel,
+                &|_| {},
+            )
+            .unwrap();
+            let info = inspect(&output, None, 1 << 24).unwrap();
+            assert!(
+                info.entries.iter().any(|entry| entry.encrypted),
+                "{format} {level} encrypted flag"
+            );
+            // 암호가 없으면 PASSWORD_REQUIRED로 거부합니다.
+            assert_eq!(
+                extract(
+                    &output,
+                    temp.path(),
+                    None,
+                    1 << 24,
+                    &cancel,
+                    &|_| {},
+                    Placement::Separate,
+                )
+                .err()
+                .unwrap(),
+                "PASSWORD_REQUIRED",
+                "{format} {level} without password"
+            );
+            // 틀린 암호로는 풀리지 않습니다.
+            assert!(
+                extract(
+                    &output,
+                    temp.path(),
+                    Some("틀린암호"),
+                    1 << 24,
+                    &cancel,
+                    &|_| {},
+                    Placement::Separate,
+                )
+                .is_err(),
+                "{format} {level} wrong password"
+            );
+            let out = extract(
+                &output,
+                temp.path(),
+                Some("달베어-암호"),
+                1 << 24,
+                &cancel,
+                &|_| {},
+                Placement::Separate,
+            )
+            .unwrap();
+            let root = Path::new(&out.path);
+            assert_eq!(
+                fs::read(root.join("비밀자료/a.txt")).unwrap(),
+                "암호 걸린 내용 ".repeat(2000).as_bytes(),
+                "{format} {level} a.txt"
+            );
+            assert_eq!(
+                fs::read(root.join("비밀자료/b.txt")).unwrap(),
+                b"second file",
+                "{format} {level} b.txt"
+            );
+            assert_eq!(
+                fs::read(root.join("비밀자료/photo.jpg")).unwrap(),
+                vec![3u8; 8192],
+                "{format} {level} photo.jpg"
+            );
+            // 원본 정리 검증도 같은 암호로 해제해 비교합니다.
+            crate::verification::verify_sources(
+                std::slice::from_ref(&source),
+                &output,
+                Some("달베어-암호"),
+                &cancel,
+                &|_| {},
+            )
+            .unwrap();
+            fs::remove_dir_all(&out.path).unwrap();
+        }
+        // TAR.GZ는 암호 설정을 지원하지 않습니다.
+        let tgz = temp.path().join("secret.tar.gz");
+        assert!(
+            archive::create_as(
+                std::slice::from_ref(&source),
+                &tgz,
+                1,
+                "tar.gz",
+                Some("암호"),
+                &cancel,
+                &|_| {},
+            )
+            .err()
+            .unwrap()
+            .contains("암호")
+        );
+        assert!(!tgz.exists());
+    }
+    #[test]
+    fn targz_named_and_here_placements_publish_atomically() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("work");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("note.txt"), b"placement").unwrap();
+        let cancel = AtomicBool::new(false);
+        let output = temp.path().join("자료.tar.gz");
+        archive::create_as(
+            std::slice::from_ref(&source),
+            &output,
+            1,
+            "tar.gz",
+            None,
+            &cancel,
+            &|_| {},
+        )
+        .unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let here = extract(
+            &output,
+            target.path(),
+            None,
+            1 << 20,
+            &cancel,
+            &|_| {},
+            Placement::Here,
+        )
+        .unwrap();
+        assert_eq!(Path::new(&here.path), target.path().canonicalize().unwrap());
+        assert_eq!(
+            fs::read(target.path().join("work/note.txt")).unwrap(),
+            b"placement"
+        );
+        assert!(extract(
+            &output,
+            target.path(),
+            None,
+            1 << 20,
+            &cancel,
+            &|_| {},
+            Placement::Here,
+        )
+        .is_err());
+        assert_eq!(fs::read_dir(target.path()).unwrap().count(), 1);
+        let named_target = tempfile::tempdir().unwrap();
+        let named = extract(
+            &output,
+            named_target.path(),
+            None,
+            1 << 20,
+            &cancel,
+            &|_| {},
+            Placement::Named,
+        )
+        .unwrap();
+        assert_eq!(
+            Path::new(&named.path).file_name().unwrap(),
+            std::ffi::OsStr::new("자료")
+        );
+        assert_eq!(
+            fs::read(Path::new(&named.path).join("work/note.txt")).unwrap(),
+            b"placement"
+        );
     }
     fn encode(data: &[u8], format: &str) -> Vec<u8> {
         match format {
@@ -561,12 +762,30 @@ mod tests {
                 };
                 let file = temp.path().join(format!("data.bin.{suffix}"));
                 fs::write(&file, encode(if is_tar { &tar } else { &payload }, format)).unwrap();
-                let result = extract(&file, temp.path(), None, 1 << 20, &cancel, &|_| {}).unwrap();
+                let result = extract(
+                    &file,
+                    temp.path(),
+                    None,
+                    1 << 20,
+                    &cancel,
+                    &|_| {},
+                    Placement::Separate,
+                )
+                .unwrap();
                 assert_eq!(
                     fs::read(Path::new(&result.path).join("data.bin")).unwrap(),
                     payload
                 );
-                assert!(extract(&file, temp.path(), None, 100, &cancel, &|_| {}).is_err());
+                assert!(extract(
+                    &file,
+                    temp.path(),
+                    None,
+                    100,
+                    &cancel,
+                    &|_| {},
+                    Placement::Separate,
+                )
+                .is_err());
             }
         }
     }
@@ -588,7 +807,16 @@ mod tests {
                 .join(file);
             let info = inspect(&path, None, 10000).unwrap();
             assert_eq!(info.entries.len(), 1);
-            let result = extract(&path, temp.path(), password, 10000, &cancel, &|_| {}).unwrap();
+            let result = extract(
+                &path,
+                temp.path(),
+                password,
+                10000,
+                &cancel,
+                &|_| {},
+                Placement::Separate,
+            )
+            .unwrap();
             assert_eq!(
                 fs::read_to_string(Path::new(&result.path).join(name)).unwrap(),
                 data
@@ -615,7 +843,8 @@ mod tests {
             None,
             1000,
             &AtomicBool::new(false),
-            &|_| {}
+            &|_| {},
+            Placement::Separate,
         )
         .is_err());
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
@@ -648,6 +877,7 @@ mod tests {
             1000,
             &AtomicBool::new(false),
             &|_| {},
+            Placement::Separate,
         )
         .unwrap();
         assert_eq!(
@@ -669,7 +899,8 @@ mod tests {
             None,
             1000,
             &AtomicBool::new(false),
-            &|_| {}
+            &|_| {},
+            Placement::Separate,
         )
         .is_err());
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);

@@ -27,8 +27,7 @@ struct State {
 #[derive(serde::Serialize)]
 struct OpenRequest {
     paths: Vec<String>,
-    compress: bool,
-    extract: bool,
+    action: String,
 }
 struct Guard(Arc<Jobs>);
 impl Drop for Guard {
@@ -51,6 +50,7 @@ async fn inspect_archive(
     password: Option<String>,
     limit_gib: u64,
 ) -> Result<archive::Info, String> {
+    let password = password.filter(|value| !value.is_empty());
     tauri::async_runtime::spawn_blocking(move || {
         formats::inspect(
             &PathBuf::from(path),
@@ -61,36 +61,56 @@ async fn inspect_archive(
     .await
     .map_err(|e| e.to_string())?
 }
+fn parent_folder(path: &std::path::Path) -> Result<PathBuf, String> {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "압축 파일의 상위 폴더를 찾을 수 없습니다.".into())
+}
 #[tauri::command]
 async fn extract_archive(
     app: tauri::AppHandle,
     state: tauri::State<'_, State>,
     path: String,
-    destination: String,
+    destination: Option<String>,
     password: Option<String>,
     limit_gib: u64,
+    layout: Option<String>,
 ) -> Result<archive::Outcome, String> {
     if !(1..=2048).contains(&limit_gib) {
         return Err("해제 한도는 1~2048 GiB여야 합니다.".into());
     }
+    let password = password.filter(|value| !value.is_empty());
+    let archive_path = PathBuf::from(&path);
+    let (placement, destination) = match layout.as_deref().unwrap_or("separate") {
+        "separate" => (
+            archive::Placement::Separate,
+            PathBuf::from(destination.ok_or("압축을 해제할 폴더를 선택하세요.")?),
+        ),
+        "here" => (archive::Placement::Here, parent_folder(&archive_path)?),
+        "named" => (archive::Placement::Named, parent_folder(&archive_path)?),
+        _ => return Err("지원하지 않는 압축 해제 방식입니다.".into()),
+    };
     let guard = begin(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
         formats::extract(
-            &PathBuf::from(path),
-            &PathBuf::from(destination),
+            &archive_path,
+            &destination,
             password.as_deref(),
             limit_gib * 1024 * 1024 * 1024,
             &_guard.0.cancel,
             &|p| {
                 let _ = app.emit("progress", p);
             },
+            placement,
         )
     })
     .await
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn create_archive(
     app: tauri::AppHandle,
     state: tauri::State<'_, State>,
@@ -99,7 +119,9 @@ async fn create_archive(
     level: i64,
     format: String,
     trash_after: bool,
+    password: Option<String>,
 ) -> Result<archive::Outcome, String> {
+    let password = password.filter(|value| !value.is_empty());
     let guard = begin(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
@@ -109,6 +131,7 @@ async fn create_archive(
             &PathBuf::from(output),
             level,
             &format,
+            password.as_deref(),
             &_guard.0.cancel,
             &|p| {
                 let _ = app.emit("progress", p);
@@ -119,6 +142,7 @@ async fn create_archive(
             let verified = verification::verify_then_trash(
                 &sources,
                 &PathBuf::from(&outcome.path),
+                password.as_deref(),
                 &_guard.0.cancel,
                 &|p| {
                     let _ = app.emit("progress", p);
@@ -140,15 +164,27 @@ fn cancel_job(state: tauri::State<'_, State>) {
 fn pending_files(state: tauri::State<'_, State>) -> Vec<OpenRequest> {
     std::mem::take(&mut *state.pending.lock().unwrap())
 }
-fn receive(app: &tauri::AppHandle, paths: Vec<String>, compress: bool, extract: bool) {
+fn parse_open_args(args: impl IntoIterator<Item = String>) -> (Vec<String>, &'static str) {
+    let mut paths = Vec::new();
+    let mut action = "open";
+    for arg in args {
+        match arg.as_str() {
+            "--compress" => action = "compress",
+            "--extract" => action = "extract-here",
+            "--extract-to" => action = "extract-named",
+            _ => paths.push(arg),
+        }
+    }
+    (paths, action)
+}
+fn receive(app: &tauri::AppHandle, paths: Vec<String>, action: &str) {
     if paths.is_empty() {
         return;
     }
     let state = app.state::<State>();
     state.pending.lock().unwrap().push(OpenRequest {
         paths,
-        compress,
-        extract,
+        action: action.to_owned(),
     });
     let _ = app.emit("open-files", ());
     if let Some(window) = app.get_webview_window("main") {
@@ -162,17 +198,8 @@ pub fn run() {
         .manage(updater::PendingUpdate::default())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
-            let compress = args.iter().any(|s| s == "--compress");
-            let extract = args.iter().any(|s| s == "--extract");
-            receive(
-                app,
-                args.into_iter()
-                    .skip(1)
-                    .filter(|s| s != "--compress" && s != "--extract")
-                    .collect(),
-                compress,
-                extract,
-            );
+            let (paths, action) = parse_open_args(args.into_iter().skip(1));
+            receive(app, paths, action);
         }))
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
@@ -199,39 +226,42 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            let args: Vec<String> = std::env::args().skip(1).collect();
-            let compress = args.iter().any(|s| s == "--compress");
-            let extract = args.iter().any(|s| s == "--extract");
-            receive(
-                app.handle(),
-                args.into_iter()
-                    .filter(|s| s != "--compress" && s != "--extract")
-                    .collect(),
-                compress,
-                extract,
-            );
+            let (paths, action) = parse_open_args(std::env::args().skip(1));
+            receive(app.handle(), paths, action);
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("DalZip 초기화 실패")
         .run(|app, event| {
+            #[cfg(target_os = "windows")]
+            let _ = app;
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Opened { urls } = &event {
                 for url in urls {
-                    if url.scheme() == "dalzip"
-                        && matches!(url.host_str(), Some("compress" | "extract"))
-                    {
-                        receive(
-                            app,
-                            url.query_pairs()
-                                .filter(|(key, _)| key == "path")
-                                .map(|(_, value)| value.into_owned())
-                                .collect(),
-                            url.host_str() == Some("compress"),
-                            url.host_str() == Some("extract"),
-                        );
+                    if url.scheme() == "dalzip" {
+                        let mut paths = Vec::new();
+                        let mut mode = String::new();
+                        for (key, value) in url.query_pairs() {
+                            match key.as_ref() {
+                                "path" => paths.push(value.into_owned()),
+                                "mode" => mode = value.into_owned(),
+                                _ => {}
+                            }
+                        }
+                        let action = match url.host_str() {
+                            Some("compress") => Some("compress"),
+                            Some("extract") => Some(if mode == "here" {
+                                "extract-here"
+                            } else {
+                                "extract-named"
+                            }),
+                            _ => None,
+                        };
+                        if let Some(action) = action {
+                            receive(app, paths, action);
+                        }
                     } else if let Ok(path) = url.to_file_path() {
-                        receive(app, vec![path.to_string_lossy().into()], false, false);
+                        receive(app, vec![path.to_string_lossy().into()], "open");
                     }
                 }
             }
@@ -242,4 +272,30 @@ pub fn run() {
                 }
             }
         });
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn args(value: &[&str]) -> Vec<String> {
+        value.iter().map(|v| v.to_string()).collect()
+    }
+    #[test]
+    fn parses_shell_actions_and_paths() {
+        assert_eq!(
+            parse_open_args(args(&["--extract", "C:\\a.zip", "C:\\b.zip"])),
+            (args(&["C:\\a.zip", "C:\\b.zip"]), "extract-here")
+        );
+        assert_eq!(
+            parse_open_args(args(&["--extract-to", "C:\\a.zip"])),
+            (args(&["C:\\a.zip"]), "extract-named")
+        );
+        assert_eq!(
+            parse_open_args(args(&["--compress", "C:\\a.txt"])),
+            (args(&["C:\\a.txt"]), "compress")
+        );
+        assert_eq!(
+            parse_open_args(args(&["C:\\a.zip"])),
+            (args(&["C:\\a.zip"]), "open")
+        );
+    }
 }

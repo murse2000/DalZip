@@ -5,6 +5,9 @@ use std::{
     sync::Arc,
 };
 
+// 스레드마다 독립적인 읽기 버퍼를 두어 ZIP 읽기 시스템 호출 횟수를 줄입니다.
+const READ_BUFFER: usize = 256 * 1024;
+
 struct Cursor {
     file: Arc<File>,
     position: u64,
@@ -48,21 +51,27 @@ impl ZipReader {
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         let length = file.metadata()?.len();
-        Ok(Self(BufReader::new(Cursor {
-            file: Arc::new(file),
-            position: 0,
-            length,
-        })))
+        Ok(Self(BufReader::with_capacity(
+            READ_BUFFER,
+            Cursor {
+                file: Arc::new(file),
+                position: 0,
+                length,
+            },
+        )))
     }
 }
 impl Clone for ZipReader {
     fn clone(&self) -> Self {
         let cursor = self.0.get_ref();
-        Self(BufReader::new(Cursor {
-            file: cursor.file.clone(),
-            position: cursor.position - self.0.buffer().len() as u64,
-            length: cursor.length,
-        }))
+        Self(BufReader::with_capacity(
+            READ_BUFFER,
+            Cursor {
+                file: cursor.file.clone(),
+                position: cursor.position - self.0.buffer().len() as u64,
+                length: cursor.length,
+            },
+        ))
     }
 }
 impl Read for ZipReader {
