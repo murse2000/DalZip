@@ -818,11 +818,12 @@ checksum = "52560adf09603e58c9a7ee1fe1dcb95a16927b17c127f0ac02d6e768a0e25bc1"
 
 [[package]]
 name = "dalzip"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "bzip2",
  "core-foundation 0.10.1",
+ "crc32fast",
  "flate2",
  "lzma-rust2 0.13.0",
  "rayon",
