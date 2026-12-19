@@ -101,3 +101,12 @@ Windows 11 x64 · Intel Core i9-13900K(32 논리 프로세서) · 127.7 GB RAM �
 - 반디집 7.46으로 ASCII 암호 ZIP(AES-256, 다중 파일 병렬·단일 파일) `bz t` All OK, 한글 암호 7Z All OK 및 내용 32/32 일치, 틀린 암호 거부를 확인했습니다. 한글 암호 ZIP은 반디집 CLI 인자 인코딩 한계로 CLI 검증하지 못했고 DalZip 자체 테스트로만 확인했습니다.
 - 병렬 단일 파일 ZIP은 Python `zipfile.testzip()`이 정상(`None`)이고, 반디집 해제 내용이 SHA-256으로 일치했습니다.
 - UI 테스트 6개, `npm run check`(TypeScript/Vite/Clippy) 통과. Windows 탐색기 확장 DLL 빌드 성공.
+
+## v0.1.2 공개 검증
+
+- 공개 릴리스: https://github.com/murse2000/DalZip/releases/tag/v0.1.2 (Latest, 2026-12-19T16:42:56Z)
+- GitHub Actions run: https://github.com/murse2000/DalZip/actions/runs/50511668874 — macOS·Windows 빌드, 테스트, 서명, Windows 업그레이드 테스트(v0.1.0 → v0.1.2), 릴리스 공개가 모두 성공했습니다.
+- 1차 run(50510376787)은 macOS에서 Windows 경로를 가정한 테스트 1개가 실패해 릴리스가 공개되지 않았고, 테스트를 플랫폼 독립적으로 수정(420b81f)한 뒤 v0.1.2 태그를 다시 푸시했습니다.
+- 공개 자산: `DalZip-0.1.2-arm64.dmg`, `DalZip-0.1.2-arm64.app.tar.gz`(+`.sig`), `DalZip-0.1.2-x64-setup.exe`(+`.sig`), `latest.json`, `SHA256SUMS.txt`.
+- 업데이트 피드 확인: https://github.com/murse2000/DalZip/releases/latest/download/latest.json → `version` 0.1.2, `darwin-aarch64`/`windows-x86_64` URL과 서명 포함.
+- v0.1.1 앱에서의 실제 업데이트 설치는 로컬에서 재현하지 않았고, 공개 피드와 서명 파일 존재를 확인했습니다.
