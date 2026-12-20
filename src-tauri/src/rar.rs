@@ -1,5 +1,5 @@
 use crate::{
-    archive::{Entry, Result, MAX_ENTRIES},
+    archive::{Entry, Result, MAX_ENTRIES, PASSWORD_INCORRECT, PASSWORD_REQUIRED},
     formats::Sink,
 };
 use std::{ffi::CString, path::Path, ptr};
@@ -12,10 +12,13 @@ impl Drop for Handle {
         }
     }
 }
-fn error(code: i32) -> String {
+fn error(code: i32, password: Option<&str>) -> String {
+    let has_password = password.is_some_and(|value| !value.is_empty());
     match code {
-        rar::ERAR_MISSING_PASSWORD => "PASSWORD_REQUIRED".into(),
-        rar::ERAR_BAD_PASSWORD => "RAR 암호가 틀립니다.".into(),
+        rar::ERAR_MISSING_PASSWORD => PASSWORD_REQUIRED.into(),
+        rar::ERAR_BAD_PASSWORD => PASSWORD_INCORRECT.into(),
+        // 암호를 넣었는데 데이터 검증이 실패하면 틀린 암호로 간주해 다시 입력받습니다.
+        rar::ERAR_BAD_DATA if has_password => PASSWORD_INCORRECT.into(),
         rar::ERAR_BAD_DATA => "RAR 데이터 또는 체크섬이 손상되었습니다.".into(),
         _ => format!("RAR 처리 실패 (코드 {code}). 분할 파일과 지원 형식을 확인하세요."),
     }
@@ -52,7 +55,7 @@ extern "C" fn callback(
         }
         rar::UCM_NEEDPASSWORD => {
             if context.password.is_empty() || p2 <= 0 {
-                context.error = Some("PASSWORD_REQUIRED".into());
+                context.error = Some(PASSWORD_REQUIRED.into());
                 return -1;
             }
             let value = context.password.as_bytes();
@@ -67,7 +70,7 @@ extern "C" fn callback(
         }
         rar::UCM_NEEDPASSWORDW => {
             if context.password.is_empty() || p2 <= 0 {
-                context.error = Some("PASSWORD_REQUIRED".into());
+                context.error = Some(PASSWORD_REQUIRED.into());
                 return -1;
             }
             let value = wide(context.password);
@@ -149,7 +152,7 @@ fn walk(path: &Path, password: Option<&str>, sink: Option<&mut Sink<'_>>) -> Res
     if raw.is_null() {
         return Err(context
             .error
-            .unwrap_or_else(|| error(data.open_result as i32)));
+            .unwrap_or_else(|| error(data.open_result as i32, password)));
     }
     let handle = Handle(raw);
     if data.flags & rar::ROADF_VOLUME != 0 {
@@ -169,7 +172,10 @@ fn walk(path: &Path, password: Option<&str>, sink: Option<&mut Sink<'_>>) -> Res
             break;
         }
         if code != 0 {
-            return Err(context.error.take().unwrap_or_else(|| error(code)));
+            return Err(context
+                .error
+                .take()
+                .unwrap_or_else(|| error(code, password)));
         }
         let file = entry(&header)?;
         if let Some(sink) = context.sink.as_mut() {
@@ -195,7 +201,7 @@ fn walk(path: &Path, password: Option<&str>, sink: Option<&mut Sink<'_>>) -> Res
             return Err(error);
         }
         if code != 0 {
-            return Err(error(code));
+            return Err(error(code, password));
         }
         if let Some(sink) = context.sink.as_mut() {
             sink.finish_entry()?;

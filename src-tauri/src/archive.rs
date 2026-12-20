@@ -1,19 +1,22 @@
+use crate::zip_writer::{
+    compression_workers, parallel_single_file, write_zip_parallel, write_zip_single_parallel,
+    zip_options,
+};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{BufWriter, Read, Seek, SeekFrom, Write},
-    ops::Range,
+    io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex, Once,
     },
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 use unicode_normalization::UnicodeNormalization;
-use zip::{write::FileOptions, ZipArchive, ZipWriter};
+use zip::{ZipArchive, ZipWriter};
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
 pub(crate) const MAX_ENTRIES: usize = 100_000;
@@ -57,6 +60,177 @@ pub struct Outcome {
     pub bytes: u64,
     pub seconds: f64,
     pub files: usize,
+}
+pub(crate) const PASSWORD_REQUIRED: &str = "PASSWORD_REQUIRED";
+pub(crate) const PASSWORD_INCORRECT: &str = "PASSWORD_INCORRECT";
+#[derive(Clone, Copy)]
+pub struct CreateOptions<'a> {
+    pub level: i64,
+    pub format: &'a str,
+    pub password: Option<&'a str>,
+    pub encrypt_header: bool,
+    pub zip_crypto: bool,
+}
+impl Default for CreateOptions<'_> {
+    fn default() -> Self {
+        Self {
+            level: 1,
+            format: "zip",
+            password: None,
+            encrypt_header: false,
+            zip_crypto: false,
+        }
+    }
+}
+pub(crate) struct Item {
+    pub path: PathBuf,
+    pub name: String,
+    pub directory: bool,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
+// 계획 시점의 크기·수정 시각과 달라진 원본은 압축을 완료하지 않습니다.
+pub(crate) fn verify_source(item: &Item) -> Result<()> {
+    if item.directory {
+        return Ok(());
+    }
+    let metadata = fs::metadata(&item.path).map_err(|error| {
+        format!(
+            "압축 중 원본 파일이 변경되었습니다: {} ({error})",
+            item.name
+        )
+    })?;
+    if metadata.len() != item.size || metadata.modified().ok() != item.modified {
+        return Err(format!("압축 중 원본 파일이 변경되었습니다: {}", item.name));
+    }
+    Ok(())
+}
+fn is_exists_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::AlreadyExists
+        || matches!(error.raw_os_error(), Some(80 | 183))
+}
+// 기존 항목을 덮어쓰지 않는 원자적 이름 변경입니다. 대상이 이미 있으면 AlreadyExists를 반환합니다.
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        unsafe extern "system" {
+            fn MoveFileExW(
+                existing_file_name: *const u16,
+                new_file_name: *const u16,
+                flags: u32,
+            ) -> i32;
+        }
+        let from: Vec<u16> = from
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let to: Vec<u16> = to
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let result = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) };
+        if result != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn renamex_np(
+                from: *const std::ffi::c_char,
+                to: *const std::ffi::c_char,
+                flags: u32,
+            ) -> std::ffi::c_int;
+        }
+        const RENAME_EXCL: u32 = 0x0000_0004;
+        let from = std::ffi::CString::new(from.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "경로에 NUL 문자가 있습니다.",
+            )
+        })?;
+        let to = std::ffi::CString::new(to.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "경로에 NUL 문자가 있습니다.",
+            )
+        })?;
+        let result = unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn renameat2(
+                old_dir: std::ffi::c_int,
+                old_path: *const std::ffi::c_char,
+                new_dir: std::ffi::c_int,
+                new_path: *const std::ffi::c_char,
+                flags: std::ffi::c_uint,
+            ) -> std::ffi::c_int;
+        }
+        const AT_FDCWD: std::ffi::c_int = -100;
+        const RENAME_NOREPLACE: std::ffi::c_uint = 1;
+        let from_path = from;
+        let to_path = to;
+        let from = std::ffi::CString::new(from_path.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "경로에 NUL 문자가 있습니다.",
+            )
+        })?;
+        let to = std::ffi::CString::new(to_path.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "경로에 NUL 문자가 있습니다.",
+            )
+        })?;
+        let result = unsafe {
+            renameat2(
+                AT_FDCWD,
+                from.as_ptr(),
+                AT_FDCWD,
+                to.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        // renameat2 미지원 커널은 사전 검사 후 rename으로 대체합니다.
+        if matches!(error.raw_os_error(), Some(22 | 38)) {
+            if fs::symlink_metadata(to_path).is_ok() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    error,
+                ));
+            }
+            return fs::rename(from_path, to_path);
+        }
+        Err(error)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        if fs::symlink_metadata(to).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "대상이 이미 있습니다.",
+            ));
+        }
+        fs::rename(from, to)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
@@ -117,7 +291,7 @@ pub(crate) fn thread_count() -> usize {
         .clamp(1, 16)
 }
 // 해제할 때마다 스레드 풀을 새로 만들지 않고 한 번만 초기화해 작업 시작 지연을 줄입니다.
-fn ensure_rayon_pool() {
+pub(crate) fn ensure_rayon_pool() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let _ = rayon::ThreadPoolBuilder::new()
@@ -235,9 +409,15 @@ fn move_into_place(staging: &Path, parent: &Path) -> Result<()> {
     }
     let mut moved: Vec<&std::ffi::OsString> = Vec::new();
     for name in &names {
-        if let Err(error) = fs::rename(staging.join(name), parent.join(name)) {
+        if let Err(error) = rename_noreplace(&staging.join(name), &parent.join(name)) {
             for done in moved.iter().rev() {
                 let _ = fs::rename(parent.join(done), staging.join(done));
+            }
+            if is_exists_error(&error) {
+                return Err(format!(
+                    "같은 이름의 항목이 이미 있습니다: {}. 기존 항목은 덮어쓰지 않습니다.",
+                    name.to_string_lossy()
+                ));
             }
             return Err(format!(
                 "압축을 푼 항목을 대상 폴더로 옮기지 못했습니다: {error}"
@@ -256,18 +436,29 @@ pub(crate) fn publish(
     match placement {
         Placement::Separate => Ok(staging.keep()),
         Placement::Named => {
-            let destination = parent.join(folder_name);
-            if fs::symlink_metadata(&destination).is_ok() {
-                return Err(format!(
-                    "같은 이름의 폴더가 이미 있습니다: {folder_name}. 기존 폴더는 덮어쓰지 않습니다."
-                ));
-            }
+            // 같은 이름의 폴더가 있으면 덮어쓰지 않고 '이름 (2)', '이름 (3)' 순서로 새 폴더를 만듭니다.
             let staged = staging.keep();
-            if let Err(error) = fs::rename(&staged, &destination) {
-                let _ = fs::remove_dir_all(&staged);
-                return Err(format!("새 폴더에 압축을 풀지 못했습니다: {error}"));
+            let mut counter = 1u32;
+            loop {
+                let destination = if counter == 1 {
+                    parent.join(folder_name)
+                } else {
+                    parent.join(format!("{folder_name} ({counter})"))
+                };
+                match rename_noreplace(&staged, &destination) {
+                    Ok(()) => return Ok(destination),
+                    Err(error) if is_exists_error(&error) && counter < 10_000 => {
+                        counter += 1;
+                    }
+                    Err(error) => {
+                        let _ = fs::remove_dir_all(&staged);
+                        if is_exists_error(&error) {
+                            return Err(format!("같은 이름의 폴더가 너무 많습니다: {folder_name}"));
+                        }
+                        return Err(format!("새 폴더에 압축을 풀지 못했습니다: {error}"));
+                    }
+                }
             }
-            Ok(destination)
         }
         Placement::Here => {
             move_into_place(staging.path(), parent)?;
@@ -345,7 +536,7 @@ pub fn extract(
         sizes.push(file.size());
     }
     if encrypted && password.is_none() {
-        return Err("PASSWORD_REQUIRED".into());
+        return Err(PASSWORD_REQUIRED.into());
     }
     validate_paths(&entries)?;
     let parent = destination.canonicalize().map_err(err)?;
@@ -394,12 +585,8 @@ pub fn extract(
             } else {
                 reader.by_index(i)
             }
-            .map_err(|e| format!("{}: {e}", relative.display()))?;
-            let out = File::options()
-                .write(true)
-                .create_new(true)
-                .open(staging.path().join(relative))
-                .map_err(err)?;
+            .map_err(|error| zip_entry_error(relative, error))?;
+            let out = create_output_file(&staging.path().join(relative)).map_err(err)?;
             let mut out = out;
             let mut written = 0u64;
             let label = relative.to_string_lossy();
@@ -407,7 +594,7 @@ pub fn extract(
                 task.check()?;
                 let count = input
                     .read(buffer)
-                    .map_err(|e| format!("무결성 확인 실패 · {}: {e}", relative.display()))?;
+                    .map_err(|error| zip_read_error(relative, error))?;
                 if count == 0 {
                     break;
                 }
@@ -439,6 +626,34 @@ pub fn extract(
     })
 }
 
+fn create_output_file(path: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        options.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+    }
+    options.open(path)
+}
+fn zip_entry_error(relative: &Path, error: zip::result::ZipError) -> String {
+    match error {
+        zip::result::ZipError::InvalidPassword => PASSWORD_INCORRECT.into(),
+        other => format!("{}: {other}", relative.display()),
+    }
+}
+fn zip_read_error(relative: &Path, error: std::io::Error) -> String {
+    let message = error.to_string();
+    if message.contains("authentication code")
+        || message.contains("Invalid password")
+        || message.contains("provided password is incorrect")
+    {
+        PASSWORD_INCORRECT.into()
+    } else {
+        format!("무결성 확인 실패 · {}: {error}", relative.display())
+    }
+}
 pub fn create(
     sources: &[PathBuf],
     output: &Path,
@@ -446,435 +661,30 @@ pub fn create(
     cancel: &AtomicBool,
     emit: &(dyn Fn(Progress) + Sync),
 ) -> Result<Outcome> {
-    create_as(sources, output, level, "zip", None, cancel, emit)
-}
-// 이미 압축된 데이터는 다시 deflate하지 않고 저장해 시간과 결과 크기를 모두 줄입니다.
-fn is_precompressed(path: &Path) -> bool {
-    const EXTENSIONS: &[&str] = &[
-        "jpg", "jpeg", "png", "gif", "webp", "avif", "heic", "heif", "jxl", "mp4", "m4v", "mkv",
-        "mov", "webm", "avi", "wmv", "flv", "mp3", "m4a", "aac", "ogg", "oga", "opus", "wma",
-        "flac", "zip", "zipx", "7z", "rar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst",
-        "lz4", "jar", "apk", "aab", "ipa", "epub", "docx", "xlsx", "pptx", "odt", "ods", "odp",
-    ];
-    path.extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(|value| EXTENSIONS.contains(&value.to_ascii_lowercase().as_str()))
-}
-fn zip_options<'a>(
-    path: Option<&Path>,
-    level: i64,
-    password: Option<&'a str>,
-) -> FileOptions<'a, ()> {
-    let stored = level == 0 || path.is_some_and(is_precompressed);
-    let options = FileOptions::default()
-        .compression_method(if stored {
-            zip::CompressionMethod::Stored
-        } else {
-            zip::CompressionMethod::Deflated
-        })
-        .compression_level(if stored { None } else { Some(level) });
-    match password {
-        Some(password) => options.with_aes_encryption(zip::AesMode::Aes256, password),
-        None => options,
-    }
-}
-// 파일이 여러 개면 파일 단위로 병렬 압축합니다. 이미 압축된 파일은 I/O 부담만 반영합니다.
-fn compression_workers(
-    items: &[(PathBuf, String, bool, u64)],
-    level: i64,
-    password: Option<&str>,
-) -> usize {
-    if level == 0 && password.is_none() {
-        return 1;
-    }
-    let files = items.iter().filter(|(_, _, directory, _)| !directory).count();
-    let compressible = if level == 0 {
-        files
-    } else {
-        items
-            .iter()
-            .filter(|(path, _, directory, _)| !directory && !is_precompressed(path))
-            .count()
-    };
-    if files < 2 || compressible < 2 {
-        return 1;
-    }
-    thread_count().min(files)
-}
-fn compression_ranges(
-    items: &[(PathBuf, String, bool, u64)],
-    workers: usize,
-    level: i64,
-) -> Vec<Range<usize>> {
-    let weights: Vec<u64> = items
-        .iter()
-        .map(|(path, _, directory, size)| {
-            if *directory {
-                0
-            } else if level != 0 && is_precompressed(path) {
-                size / 16 + 1
-            } else {
-                size.saturating_add(1)
-            }
-        })
-        .collect();
-    let total: u64 = weights.iter().sum();
-    let mut ranges = Vec::with_capacity(workers);
-    let mut start = 0usize;
-    let mut prefix = 0u64;
-    for worker in 1..workers {
-        let target = (total as u128 * worker as u128 / workers as u128) as u64;
-        let mut end = start;
-        while end < items.len() && prefix < target {
-            prefix += weights[end];
-            end += 1;
-        }
-        if end > start {
-            ranges.push(start..end);
-            start = end;
-        }
-    }
-    if start < items.len() {
-        ranges.push(start..items.len());
-    }
-    ranges
-}
-fn write_zip_worker(
-    items: &[(PathBuf, String, bool, u64)],
-    range: Range<usize>,
-    level: i64,
-    password: Option<&str>,
-    parent: &Path,
-    task: &Task<'_>,
-) -> Result<ZipArchive<File>> {
-    let file = tempfile::tempfile_in(parent).map_err(err)?;
-    let mut writer = ZipWriter::new(BufWriter::with_capacity(BUFFER, file));
-    let mut buffer = vec![0u8; BUFFER];
-    for (source, name, directory, size) in &items[range] {
-        task.check()?;
-        if *directory {
-            writer
-                .add_directory(name, zip_options(None, level, password))
-                .map_err(err)?;
-            continue;
-        }
-        writer
-            .start_file(
-                name.as_str(),
-                zip_options(Some(source), level, password).large_file(*size >= u32::MAX as u64),
-            )
-            .map_err(err)?;
-        let mut input = File::open(source).map_err(err)?;
-        let mut read = 0u64;
-        loop {
-            task.check()?;
-            let count = input.read(&mut buffer).map_err(err)?;
-            if count == 0 {
-                break;
-            }
-            read += count as u64;
-            if read > *size {
-                return Err(format!("압축 중 원본 크기가 변경되었습니다: {name}"));
-            }
-            writer.write_all(&buffer[..count]).map_err(err)?;
-            task.advance(count as u64, name);
-        }
-        if read != *size {
-            return Err(format!("압축 중 원본 크기가 변경되었습니다: {name}"));
-        }
-    }
-    let mut inner = writer.finish().map_err(err)?;
-    inner.flush().map_err(err)?;
-    let mut file = inner.into_inner().map_err(|error| error.to_string())?;
-    file.seek(SeekFrom::Start(0)).map_err(err)?;
-    ZipArchive::new(file).map_err(err)
-}
-const PARALLEL_CHUNK: usize = 1024 * 1024;
-// 단일 파일 병렬 압축은 32비트 ZIP 크기 필드 한도 안에서만 사용합니다.
-const PARALLEL_SINGLE_MIN: u64 = 8 * 1024 * 1024;
-const PARALLEL_SINGLE_MAX: u64 = 3_758_096_384;
-fn parallel_single_file<'a>(
-    items: &'a [(PathBuf, String, bool, u64)],
-    level: i64,
-    password: Option<&str>,
-) -> Option<&'a (PathBuf, String, bool, u64)> {
-    if level == 0 || password.is_some() || thread_count() <= 1 {
-        return None;
-    }
-    let mut found = None;
-    for item in items {
-        if item.2 {
-            continue;
-        }
-        if found.is_some() {
-            return None;
-        }
-        found = Some(item);
-    }
-    let file = found?;
-    if is_precompressed(&file.0) || !(PARALLEL_SINGLE_MIN..PARALLEL_SINGLE_MAX).contains(&file.3) {
-        return None;
-    }
-    Some(file)
-}
-// 청크마다 deflate 후 종료하지 않고 sync flush해 하나의 연속 스트림으로 붙입니다.
-fn deflate_chunk(data: &[u8], level: i64, last: bool) -> Result<Vec<u8>> {
-    let mut compressor = flate2::Compress::new(flate2::Compression::new(level as u32), false);
-    let mut out = Vec::with_capacity(data.len() + data.len() / 8 + 4096);
-    let flush = if last {
-        flate2::FlushCompress::Finish
-    } else {
-        flate2::FlushCompress::Sync
-    };
-    let mut input = data;
-    loop {
-        if out.len() == out.capacity() {
-            out.reserve(out.capacity().max(64 * 1024));
-        }
-        let before_in = compressor.total_in();
-        let before_out = compressor.total_out();
-        let status = compressor
-            .compress_vec(input, &mut out, flush)
-            .map_err(err)?;
-        let consumed = (compressor.total_in() - before_in) as usize;
-        let produced = compressor.total_out() - before_out;
-        input = &input[consumed..];
-        if status == flate2::Status::StreamEnd {
-            break;
-        }
-        let has_spare = out.len() < out.capacity();
-        if last {
-            if consumed == 0 && produced == 0 && has_spare {
-                return Err("압축 스트림을 완료하지 못했습니다.".into());
-            }
-        } else if (input.is_empty() && produced > 0)
-            || (consumed == 0 && produced == 0 && has_spare)
-        {
-            break;
-        }
-    }
-    Ok(out)
-}
-fn write_u16(writer: &mut impl Write, value: u16) -> Result<()> {
-    writer.write_all(&value.to_le_bytes()).map_err(err)
-}
-fn write_u32(writer: &mut impl Write, value: u32) -> Result<()> {
-    writer.write_all(&value.to_le_bytes()).map_err(err)
-}
-fn write_single_local_header(writer: &mut impl Write, name: &[u8]) -> Result<()> {
-    write_u32(writer, 0x0403_4b50)?;
-    write_u16(writer, 20)?;
-    write_u16(writer, 0x0800)?;
-    write_u16(writer, 8)?;
-    write_u16(writer, 0)?;
-    write_u16(writer, 0x0021)?;
-    write_u32(writer, 0)?;
-    write_u32(writer, 0)?;
-    write_u32(writer, 0)?;
-    write_u16(writer, name.len() as u16)?;
-    write_u16(writer, 0)?;
-    writer.write_all(name).map_err(err)
-}
-fn write_single_central_directory(
-    writer: &mut impl Write,
-    name: &[u8],
-    crc: u32,
-    compressed: u32,
-    uncompressed: u32,
-) -> Result<()> {
-    write_u32(writer, 0x0201_4b50)?;
-    write_u16(writer, 0x0314)?;
-    write_u16(writer, 20)?;
-    write_u16(writer, 0x0800)?;
-    write_u16(writer, 8)?;
-    write_u16(writer, 0)?;
-    write_u16(writer, 0x0021)?;
-    write_u32(writer, crc)?;
-    write_u32(writer, compressed)?;
-    write_u32(writer, uncompressed)?;
-    write_u16(writer, name.len() as u16)?;
-    write_u16(writer, 0)?;
-    write_u16(writer, 0)?;
-    write_u16(writer, 0)?;
-    write_u16(writer, 0)?;
-    write_u32(writer, 0)?;
-    write_u32(writer, 0)?;
-    writer.write_all(name).map_err(err)
-}
-fn write_single_eocd(
-    writer: &mut impl Write,
-    directory_size: u32,
-    directory_offset: u32,
-) -> Result<()> {
-    write_u32(writer, 0x0605_4b50)?;
-    write_u16(writer, 0)?;
-    write_u16(writer, 0)?;
-    write_u16(writer, 1)?;
-    write_u16(writer, 1)?;
-    write_u32(writer, directory_size)?;
-    write_u32(writer, directory_offset)?;
-    write_u16(writer, 0)?;
-    Ok(())
-}
-fn write_zip_single_parallel(
-    items: &[(PathBuf, String, bool, u64)],
-    item: &(PathBuf, String, bool, u64),
-    parent: &Path,
-    tmp: &mut tempfile::NamedTempFile,
-    level: i64,
-    task: &Task<'_>,
-) -> Result<()> {
-    let (source, name, _, size) = item;
-    let name_bytes = name.as_bytes();
-    if name_bytes.len() > u16::MAX as usize {
-        return Err("파일 이름이 너무 깁니다.".into());
-    }
-    let window = thread_count().max(1) * 2;
-    let total_chunks = size.div_ceil(PARALLEL_CHUNK as u64);
-    ensure_rayon_pool();
-    let file = tempfile::tempfile_in(parent).map_err(err)?;
-    let mut writer = BufWriter::with_capacity(BUFFER, file);
-    write_single_local_header(&mut writer, name_bytes)?;
-    let mut input = File::open(source).map_err(err)?;
-    let mut crc = crc32fast::Hasher::new();
-    let mut compressed_total = 0u64;
-    let mut next_chunk = 0u64;
-    while next_chunk < total_chunks {
-        task.check()?;
-        let batch_end = (next_chunk + window as u64).min(total_chunks);
-        let mut batch = Vec::with_capacity((batch_end - next_chunk) as usize);
-        for index in next_chunk..batch_end {
-            let offset = index * PARALLEL_CHUNK as u64;
-            let length = (size - offset).min(PARALLEL_CHUNK as u64) as usize;
-            let mut data = vec![0u8; length];
-            if let Err(error) = input.read_exact(&mut data) {
-                return Err(format!("압축 중 원본 크기가 변경되었습니다: {name} ({error})"));
-            }
-            crc.update(&data);
-            batch.push((data, index + 1 == total_chunks));
-        }
-        let results: Vec<(usize, Result<Vec<u8>>)> = batch
-            .into_par_iter()
-            .map(|(data, last)| {
-                let length = data.len();
-                (length, deflate_chunk(&data, level, last))
-            })
-            .collect();
-        for (length, result) in results {
-            task.check()?;
-            let bytes = result?;
-            writer.write_all(&bytes).map_err(err)?;
-            compressed_total += bytes.len() as u64;
-            task.advance(length as u64, name);
-        }
-        next_chunk = batch_end;
-    }
-    let mut probe = [0u8; 1];
-    if input.read(&mut probe).map_err(err)? != 0 {
-        return Err(format!("압축 중 원본 크기가 변경되었습니다: {name}"));
-    }
-    if compressed_total >= u32::MAX as u64 {
-        return Err("압축 결과가 ZIP 크기 한도를 초과했습니다.".into());
-    }
-    let crc = crc.finalize();
-    writer.flush().map_err(err)?;
-    let mut file = writer.into_inner().map_err(|error| error.to_string())?;
-    let data_end = 30 + name_bytes.len() as u64 + compressed_total;
-    file.seek(SeekFrom::Start(14)).map_err(err)?;
-    file.write_all(&crc.to_le_bytes()).map_err(err)?;
-    file.write_all(&(compressed_total as u32).to_le_bytes())
-        .map_err(err)?;
-    file.write_all(&(*size as u32).to_le_bytes()).map_err(err)?;
-    file.seek(SeekFrom::Start(data_end)).map_err(err)?;
-    write_single_central_directory(
-        &mut file,
-        name_bytes,
-        crc,
-        compressed_total as u32,
-        *size as u32,
-    )?;
-    let directory_size = 46 + name_bytes.len() as u64;
-    write_single_eocd(&mut file, directory_size as u32, data_end as u32)?;
-    file.seek(SeekFrom::Start(0)).map_err(err)?;
-    let mut archive = ZipArchive::new(file).map_err(err)?;
-    // 폴더 항목은 원래 순서대로 추가하고, 병렬 압축한 파일은 압축된 그대로 복사합니다.
-    let mut final_writer = ZipWriter::new(BufWriter::with_capacity(BUFFER, tmp.as_file_mut()));
-    for (_, folder, directory, _) in items {
-        task.check()?;
-        if *directory {
-            final_writer
-                .add_directory(folder, zip_options(None, level, None))
-                .map_err(err)?;
-        } else {
-            let entry = archive.by_index(0).map_err(err)?;
-            final_writer.raw_copy_file(entry).map_err(err)?;
-        }
-    }
-    let mut inner = final_writer.finish().map_err(err)?;
-    inner.flush().map_err(err)?;
-    Ok(())
-}
-fn write_zip_parallel(
-    items: &[(PathBuf, String, bool, u64)],
-    parent: &Path,
-    tmp: &mut tempfile::NamedTempFile,
-    level: i64,
-    password: Option<&str>,
-    task: &Task<'_>,
-    cancel: &AtomicBool,
-) -> Result<()> {
-    let workers = compression_workers(items, level, password);
-    let ranges = compression_ranges(items, workers, level);
-    let archives =
-        std::thread::scope(|scope| -> std::result::Result<Vec<ZipArchive<File>>, String> {
-            let mut handles = Vec::with_capacity(ranges.len());
-            for range in ranges {
-                handles.push(
-                    std::thread::Builder::new()
-                        .name("dalzip-compress".into())
-                        .spawn_scoped(scope, move || {
-                            write_zip_worker(items, range, level, password, parent, task)
-                        })
-                        .map_err(err)?,
-                );
-            }
-            let mut archives = Vec::with_capacity(handles.len());
-            for handle in handles {
-                let result = match handle.join() {
-                    Ok(result) => result,
-                    Err(_) => Err("압축 작업 중 오류가 발생했습니다.".into()),
-                };
-                match result {
-                    Ok(archive) => archives.push(archive),
-                    Err(error) => {
-                        cancel.store(true, Ordering::Relaxed);
-                        return Err(error);
-                    }
-                }
-            }
-            Ok(archives)
-        })?;
-    // 작업별 ZIP을 압축된 그대로 복사해 원래 항목 순서를 유지합니다.
-    let mut writer = ZipWriter::new(BufWriter::with_capacity(BUFFER, tmp.as_file_mut()));
-    for archive in archives {
-        task.check()?;
-        writer.merge_archive(archive).map_err(err)?;
-    }
-    let mut inner = writer.finish().map_err(err)?;
-    inner.flush().map_err(err)?;
-    Ok(())
+    create_as(
+        sources,
+        output,
+        CreateOptions {
+            level,
+            ..Default::default()
+        },
+        cancel,
+        emit,
+    )
 }
 pub fn create_as(
     sources: &[PathBuf],
     output: &Path,
-    level: i64,
-    format: &str,
-    password: Option<&str>,
+    options: CreateOptions<'_>,
     cancel: &AtomicBool,
     emit: &(dyn Fn(Progress) + Sync),
 ) -> Result<Outcome> {
     let started = Instant::now();
-    let password = password.filter(|value| !value.is_empty());
+    let level = options.level;
+    let format = options.format;
+    let password = options.password.filter(|value| !value.is_empty());
+    let zip_crypto = options.zip_crypto && password.is_some() && format == "zip";
+    let encrypt_header = options.encrypt_header && password.is_some() && format == "7z";
     if !output
         .to_string_lossy()
         .to_lowercase()
@@ -905,7 +715,7 @@ pub fn create_as(
     if output.exists() {
         return Err("같은 이름의 파일이 있습니다. 다른 이름을 선택하세요.".into());
     }
-    let mut items = Vec::new();
+    let mut items: Vec<Item> = Vec::new();
     let mut paths = Vec::new();
     let mut total = 0u64;
     for source in sources {
@@ -940,19 +750,21 @@ pub fn create_as(
                 .ok_or("UTF-8로 표현할 수 없는 파일 이름입니다.")?
                 .replace('\\', "/");
             let path = safe_name(&name)?;
+            let metadata = item.metadata().map_err(err)?;
             let size = if item.file_type().is_file() {
-                item.metadata().map_err(err)?.len()
+                metadata.len()
             } else {
                 0
             };
             total = total.checked_add(size).ok_or("전체 크기 오버플로")?;
             paths.push((path, item.file_type().is_dir()));
-            items.push((
-                item.path().to_owned(),
+            items.push(Item {
+                path: item.path().to_owned(),
                 name,
-                item.file_type().is_dir(),
+                directory: item.file_type().is_dir(),
                 size,
-            ));
+                modified: metadata.modified().ok(),
+            });
             if items.len() > MAX_ENTRIES {
                 return Err("항목 수가 안전 한도(100,000개)를 초과했습니다.".into());
             }
@@ -962,30 +774,39 @@ pub fn create_as(
     let mut tmp = tempfile::NamedTempFile::new_in(&parent).map_err(err)?;
     let task = Task::new(cancel, total, emit);
     if format != "zip" {
-        crate::formats::write_archive(tmp.as_file_mut(), &items, format, level, &task, password)?;
-    } else if let Some(file) = parallel_single_file(&items, level, password) {
-        write_zip_single_parallel(&items, file, &parent, &mut tmp, level, &task)?;
-    } else if compression_workers(&items, level, password) > 1 {
+        crate::formats::write_archive(
+            tmp.as_file_mut(),
+            &items,
+            format,
+            level,
+            &task,
+            password,
+            encrypt_header,
+        )?;
+    } else if parallel_single_file(&items, level, zip_crypto).is_some() {
+        write_zip_single_parallel(&items, &mut tmp, level, &task, false, password)?;
+    } else if compression_workers(&items, level, password, zip_crypto) > 1 {
         write_zip_parallel(&items, &parent, &mut tmp, level, password, &task, cancel)?;
     } else {
         let mut writer = ZipWriter::new(BufWriter::with_capacity(BUFFER, tmp.as_file_mut()));
         let mut buffer = vec![0u8; BUFFER];
-        for (source, name, directory, size) in &items {
+        for item in &items {
             task.check()?;
-            if *directory {
+            verify_source(item)?;
+            if item.directory {
                 writer
-                    .add_directory(name, zip_options(None, level, password))
+                    .add_directory(&item.name, zip_options(None, level, password, zip_crypto))
                     .map_err(err)?;
                 continue;
             }
             writer
                 .start_file(
-                    name.as_str(),
-                    zip_options(Some(source), level, password)
-                        .large_file(*size >= u32::MAX as u64),
+                    item.name.as_str(),
+                    zip_options(Some(&item.path), level, password, zip_crypto)
+                        .large_file(item.size >= u32::MAX as u64),
                 )
                 .map_err(err)?;
-            let mut input = File::open(source).map_err(err)?;
+            let mut input = File::open(&item.path).map_err(err)?;
             let mut read = 0u64;
             loop {
                 task.check()?;
@@ -994,15 +815,16 @@ pub fn create_as(
                     break;
                 }
                 read += count as u64;
-                if read > *size {
-                    return Err(format!("압축 중 원본 크기가 변경되었습니다: {name}"));
+                if read > item.size {
+                    return Err(format!("압축 중 원본 크기가 변경되었습니다: {}", item.name));
                 }
                 writer.write_all(&buffer[..count]).map_err(err)?;
-                task.advance(count as u64, name);
+                task.advance(count as u64, &item.name);
             }
-            if read != *size {
-                return Err(format!("압축 중 원본 크기가 변경되었습니다: {name}"));
+            if read != item.size {
+                return Err(format!("압축 중 원본 크기가 변경되었습니다: {}", item.name));
             }
+            verify_source(item)?;
         }
         writer.finish().map_err(err)?.flush().map_err(err)?;
     }
@@ -1014,7 +836,7 @@ pub fn create_as(
         path: output.to_string_lossy().into(),
         bytes: total,
         seconds: started.elapsed().as_secs_f64(),
-        files: items.iter().filter(|i| !i.2).count(),
+        files: items.iter().filter(|item| !item.directory).count(),
     })
 }
 
@@ -1110,7 +932,11 @@ mod tests {
             })
             .collect();
         let info = inspect(&zip).unwrap();
-        let actual: Vec<String> = info.entries.iter().map(|entry| entry.name.clone()).collect();
+        let actual: Vec<String> = info
+            .entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
         assert_eq!(actual, expected);
         // 이미 압축된 형식은 저장, 텍스트는 deflate로 기록합니다.
         let mut archive = open(&zip).unwrap();
@@ -1141,7 +967,10 @@ mod tests {
             fs::read(root.join("src/docs/나.txt")).unwrap(),
             "DalZip ".repeat(5000).as_bytes()
         );
-        assert_eq!(fs::read(root.join("src/photo.JPG")).unwrap().len(), 64 * 1024);
+        assert_eq!(
+            fs::read(root.join("src/photo.JPG")).unwrap().len(),
+            64 * 1024
+        );
     }
     #[test]
     fn parallel_single_file_zip_round_trip() {
@@ -1153,7 +982,9 @@ mod tests {
         for (index, block) in data.chunks_mut(4096).enumerate() {
             let seed = (index as u8).wrapping_mul(31);
             for (offset, byte) in block.iter_mut().enumerate() {
-                *byte = seed.wrapping_add(offset as u8).rotate_left((index % 7) as u32);
+                *byte = seed
+                    .wrapping_add(offset as u8)
+                    .rotate_left((index % 7) as u32);
             }
         }
         fs::write(&source, &data).unwrap();
@@ -1161,8 +992,8 @@ mod tests {
         // 폴더 선택(디렉터리 항목 포함)과 파일 단독 선택 모두 병렬 경로를 사용합니다.
         for (index, selected) in [folder.clone(), source.clone()].into_iter().enumerate() {
             let zip = tmp.path().join(format!("big-{index}.zip"));
-            let outcome = create(std::slice::from_ref(&selected), &zip, 1, &cancel, &|_| {})
-                .unwrap();
+            let outcome =
+                create(std::slice::from_ref(&selected), &zip, 1, &cancel, &|_| {}).unwrap();
             assert_eq!(outcome.files, 1);
             let out = extract(
                 &zip,
@@ -1174,20 +1005,14 @@ mod tests {
                 Placement::Separate,
             )
             .unwrap();
-            let extracted = Path::new(&out.path).join(
-                if index == 0 {
-                    "큰 폴더/큰 파일.bin"
-                } else {
-                    "큰 파일.bin"
-                },
-            );
+            let extracted = Path::new(&out.path).join(if index == 0 {
+                "큰 폴더/큰 파일.bin"
+            } else {
+                "큰 파일.bin"
+            });
             assert_eq!(fs::read(extracted).unwrap(), data);
             let info = inspect(&zip).unwrap();
-            let entry = info
-                .entries
-                .iter()
-                .find(|entry| !entry.directory)
-                .unwrap();
+            let entry = info.entries.iter().find(|entry| !entry.directory).unwrap();
             assert_eq!(entry.size, data.len() as u64);
             assert!(info.entries.iter().any(|entry| !entry.directory));
         }
@@ -1266,7 +1091,10 @@ mod tests {
             Placement::Here,
         )
         .is_err());
-        assert_eq!(fs::read(target.path().join("source/a.txt")).unwrap(), b"keep");
+        assert_eq!(
+            fs::read(target.path().join("source/a.txt")).unwrap(),
+            b"keep"
+        );
         assert_eq!(fs::read_dir(target.path()).unwrap().count(), 2);
     }
     #[test]
@@ -1290,8 +1118,8 @@ mod tests {
         let expected = tmp.path().canonicalize().unwrap().join("보고서");
         assert_eq!(Path::new(&out.path), expected);
         assert_eq!(fs::read(expected.join("file.txt")).unwrap(), b"payload");
-        // 같은 이름의 폴더가 이미 있으면 덮어쓰지 않습니다.
-        assert!(extract(
+        // 같은 이름의 폴더가 있으면 덮어쓰지 않고 '보고서 (2)' 폴더에 해제합니다.
+        let second = extract(
             &zip,
             tmp.path(),
             None,
@@ -1300,8 +1128,269 @@ mod tests {
             &|_| {},
             Placement::Named,
         )
-        .is_err());
-        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 3);
+        .unwrap();
+        let second_path = Path::new(&second.path);
+        assert_eq!(
+            second_path.file_name().unwrap(),
+            std::ffi::OsStr::new("보고서 (2)")
+        );
+        assert_eq!(fs::read(second_path.join("file.txt")).unwrap(), b"payload");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 4);
+    }
+    #[test]
+    fn rename_noreplace_keeps_existing_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("from");
+        let to = tmp.path().join("to");
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"existing").unwrap();
+        let error = rename_noreplace(&from, &to).unwrap_err();
+        assert!(is_exists_error(&error));
+        assert_eq!(fs::read(&from).unwrap(), b"new");
+        assert_eq!(fs::read(&to).unwrap(), b"existing");
+        assert!(rename_noreplace(&from, &tmp.path().join("moved")).is_ok());
+        assert_eq!(fs::read(tmp.path().join("moved")).unwrap(), b"new");
+    }
+    #[test]
+    fn verify_source_detects_content_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("data.bin");
+        fs::write(&source, b"original").unwrap();
+        let metadata = fs::metadata(&source).unwrap();
+        let item = Item {
+            path: source.clone(),
+            name: "data.bin".into(),
+            directory: false,
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+        };
+        verify_source(&item).unwrap();
+        // 크기는 같아도 수정 시각이 바뀌면 원본 변경으로 거부합니다.
+        fs::write(&source, b"changed!").unwrap();
+        File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800))
+            .unwrap();
+        assert!(verify_source(&item).is_err());
+        let directory = Item {
+            path: tmp.path().to_owned(),
+            name: "folder".into(),
+            directory: true,
+            size: 0,
+            modified: None,
+        };
+        verify_source(&directory).unwrap();
+    }
+    #[test]
+    fn parallel_single_file_aes_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("암호 큰 파일.bin");
+        let mut data = vec![0u8; 9 * 1024 * 1024 + 77];
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = (((index as u32).wrapping_mul(2_654_435_761) >> 24) as u8) ^ (index / 11) as u8;
+        }
+        fs::write(&source, &data).unwrap();
+        let zip = tmp.path().join("aes-big.zip");
+        let cancel = AtomicBool::new(false);
+        let outcome = create_as(
+            std::slice::from_ref(&source),
+            &zip,
+            CreateOptions {
+                level: 1,
+                format: "zip",
+                password: Some("달베어-암호"),
+                ..Default::default()
+            },
+            &cancel,
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(outcome.files, 1);
+        assert_eq!(
+            extract(
+                &zip,
+                tmp.path(),
+                None,
+                1 << 30,
+                &cancel,
+                &|_| {},
+                Placement::Separate,
+            )
+            .err()
+            .unwrap(),
+            PASSWORD_REQUIRED
+        );
+        assert_eq!(
+            extract(
+                &zip,
+                tmp.path(),
+                Some("틀린암호"),
+                1 << 30,
+                &cancel,
+                &|_| {},
+                Placement::Separate,
+            )
+            .err()
+            .unwrap(),
+            PASSWORD_INCORRECT
+        );
+        let out = extract(
+            &zip,
+            tmp.path(),
+            Some("달베어-암호"),
+            1 << 30,
+            &cancel,
+            &|_| {},
+            Placement::Separate,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(Path::new(&out.path).join("암호 큰 파일.bin")).unwrap(),
+            data
+        );
+        let bytes = fs::read(&zip).unwrap();
+        let central = bytes
+            .windows(4)
+            .position(|window| window == 0x0201_4b50u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            u16::from_le_bytes([bytes[central + 10], bytes[central + 11]]),
+            99
+        );
+        assert_eq!(
+            u16::from_le_bytes([bytes[central + 6], bytes[central + 7]]),
+            51
+        );
+        assert!(bytes
+            .windows(11)
+            .any(|window| window
+                == [0x01, 0x99, 0x07, 0x00, 0x02, 0x00, 0x41, 0x45, 0x03, 0x08, 0x00]));
+        let info = inspect(&zip).unwrap();
+        assert!(info.entries.iter().any(|entry| entry.encrypted));
+    }
+    #[test]
+    fn parallel_single_file_aes_zip64_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("암호 폴더");
+        fs::create_dir(&folder).unwrap();
+        let source = folder.join("큰 파일.bin");
+        let data: Vec<u8> = (0..(2 * 1024 * 1024 + 31))
+            .map(|index| ((index as u32).wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        fs::write(&source, &data).unwrap();
+        let metadata = fs::metadata(&source).unwrap();
+        let items = vec![
+            Item {
+                path: folder.clone(),
+                name: "암호 폴더".into(),
+                directory: true,
+                size: 0,
+                modified: None,
+            },
+            Item {
+                path: source.clone(),
+                name: "암호 폴더/큰 파일.bin".into(),
+                directory: false,
+                size: metadata.len(),
+                modified: metadata.modified().ok(),
+            },
+        ];
+        let cancel = AtomicBool::new(false);
+        let noop = |_: Progress| {};
+        let task = Task::new(&cancel, metadata.len(), &noop);
+        let mut tmp_file = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
+        write_zip_single_parallel(&items, &mut tmp_file, 1, &task, true, Some("비번-test"))
+            .unwrap();
+        tmp_file.as_file().sync_all().unwrap();
+        let zip = tmp.path().join("aes-zip64.zip");
+        tmp_file.persist_noclobber(&zip).unwrap();
+        let out = extract(
+            &zip,
+            tmp.path(),
+            Some("비번-test"),
+            1 << 30,
+            &cancel,
+            &|_| {},
+            Placement::Separate,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(Path::new(&out.path).join("암호 폴더/큰 파일.bin")).unwrap(),
+            data
+        );
+        assert_eq!(
+            extract(
+                &zip,
+                tmp.path(),
+                Some("틀린암호"),
+                1 << 30,
+                &cancel,
+                &|_| {},
+                Placement::Separate,
+            )
+            .err()
+            .unwrap(),
+            PASSWORD_INCORRECT
+        );
+    }
+    #[test]
+    fn parallel_single_file_zip64_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("압축 폴더");
+        fs::create_dir(&folder).unwrap();
+        let source = folder.join("큰 파일.bin");
+        let mut data = vec![0u8; 2 * 1024 * 1024 + 31];
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = (((index as u32).wrapping_mul(2_654_435_761) >> 24) as u8) ^ (index / 13) as u8;
+        }
+        fs::write(&source, &data).unwrap();
+        let metadata = fs::metadata(&source).unwrap();
+        let items = vec![
+            Item {
+                path: folder.clone(),
+                name: "압축 폴더".into(),
+                directory: true,
+                size: 0,
+                modified: None,
+            },
+            Item {
+                path: source.clone(),
+                name: "압축 폴더/큰 파일.bin".into(),
+                directory: false,
+                size: metadata.len(),
+                modified: metadata.modified().ok(),
+            },
+        ];
+        let cancel = AtomicBool::new(false);
+        let noop = |_: Progress| {};
+        let task = Task::new(&cancel, metadata.len(), &noop);
+        let mut tmp_file = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
+        write_zip_single_parallel(&items, &mut tmp_file, 1, &task, true, None).unwrap();
+        tmp_file.as_file().sync_all().unwrap();
+        let zip = tmp.path().join("zip64.zip");
+        tmp_file.persist_noclobber(&zip).unwrap();
+        if let Some(path) = std::env::var_os("DALZIP_ZIP64_TEST_OUTPUT") {
+            fs::copy(&zip, path).unwrap();
+        }
+        let bytes = fs::read(&zip).unwrap();
+        assert!(bytes.windows(4).any(|w| w == 0x0606_4b50u32.to_le_bytes()));
+        assert!(bytes.windows(4).any(|w| w == 0x0706_4b50u32.to_le_bytes()));
+        let out = extract(
+            &zip,
+            tmp.path(),
+            None,
+            1 << 30,
+            &cancel,
+            &|_| {},
+            Placement::Separate,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(Path::new(&out.path).join("압축 폴더/큰 파일.bin")).unwrap(),
+            data
+        );
     }
     #[test]
     fn rejects_traversal_collisions_and_bombs_without_output() {

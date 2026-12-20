@@ -110,3 +110,54 @@ Windows 11 x64 · Intel Core i9-13900K(32 논리 프로세서) · 127.7 GB RAM �
 - 공개 자산: `DalZip-0.1.2-arm64.dmg`, `DalZip-0.1.2-arm64.app.tar.gz`(+`.sig`), `DalZip-0.1.2-x64-setup.exe`(+`.sig`), `latest.json`, `SHA256SUMS.txt`.
 - 업데이트 피드 확인: https://github.com/murse2000/DalZip/releases/latest/download/latest.json → `version` 0.1.2, `darwin-aarch64`/`windows-x86_64` URL과 서명 포함.
 - v0.1.1 앱에서의 실제 업데이트 설치는 로컬에서 재현하지 않았고, 공개 피드와 서명 파일 존재를 확인했습니다.
+
+## 2026-12-20 · 미배포 개선 검증(v0.1.3 후보)
+
+Windows 11 x64 · Intel Core i9-13900K(32 논리 프로세서) · Release 빌드 · 로컬 디스크 캐시 상태에서 측정했습니다.
+
+### 성능 (중앙값, 3회)
+
+| 항목 | 개선 전 | 개선 후 | 비고 |
+| --- | ---: | ---: | --- |
+| ZIP 256MiB 단일 파일 (빠르게·수준 1) | 0.554초 | 0.384초 | 1-pass ZIP64 작성. Bandizip 7.46(0.420초)보다 빠름 |
+| ZIP 256MiB 단일 파일 (표준·수준 6) | 0.626초 | 0.469초 | Bandizip 0.416초 대비 0.89배 |
+| 7Z 128MiB mixed 32파일 (수준 1) | 14.645초 | 1.710초 | 파일별 독립 블록 병렬. 8.6배 |
+| 7Z 256MiB 단일 파일 (수준 1) | - | 5.059초 | LZMA2 내부 청크 병렬(MT) |
+
+- ZIP 1-pass는 첫 실행(콜드 캐시) 1.104초, 이후 0.38초였습니다. 256MiB 단일 파일 ZIP 크기는 143,123,878바이트로 기존 2-pass(143,117,722)와 0.004% 차이입니다.
+- ZIP 압축은 병렬 청크 스트림을 최종 파일에 직접 기록하고 로컬 헤더를 패치합니다. ZIP64가 필요하면 로컬/중앙 extra와 ZIP64 EOCD64·locator를 작성합니다(강제 ZIP64 소형 파일로 경로 검증).
+- 7Z는 `prepare_block`+`push_prepared_block`으로 파일별 병렬 압축(입력 배치 상한 256MiB)하고, 8MiB 이상 단일 파일은 `Lzma2Options::from_level_mt`로 압축합니다. 폴더(파일)마다 새 AES salt/IV를 사용합니다.
+- 해제는 256KiB 순차 읽기 힌트(`FILE_FLAG_SEQUENTIAL_SCAN`)를 추가했습니다.
+
+### 호환성 검증 (Bandizip 7.46 Beta CLI)
+
+| 파일 | 무결성(`bz t`) | 해제·내용 | 비고 |
+| --- | --- | --- | --- |
+| ZIP 1-pass 256MiB 단일 파일 | All OK | - | Python `zipfile.testzip()` None |
+| 강제 ZIP64 단일 파일 | All OK | 일치 | Python `zipfile.testzip()` None |
+| AES-256 병렬 ZIP(ASCII 암호) | All OK | 트리 일치 | 중앙 디렉터리 메서드 99 확인 |
+| ZipCrypto ZIP | All OK | 트리 일치 | |
+| AES-256 병렬 7Z | All OK | 트리 일치 | 틀린 암호 거부 |
+| 7Z 파일 이름(헤더) 암호화 | 암호 없음 거부, 암호 All OK | 트리 일치 | |
+
+- Rust 테스트 31개 통과: 잘못된 암호를 `PASSWORD_INCORRECT`로 구분(ZIP AES·ZipCrypto·7Z·RAR), ZIP64, ZipCrypto 생성, 7Z 병렬/MT/헤더 암호화, `(2)` 대안 폴더, no-replace rename, 크기·수정 시각 변경 감지, AES 병렬 ZIP 중앙 메서드 99·ZIP64 조합, Tauri 생성 요청 구조체 역직렬화.
+- Vitest 12개 통과: 기존 updater 6개, `src/format.ts` 3개, `src/dialogs.ts`(Enter 제출·취소·ESC·재시도 안내) 3개. Windows 탐색기 확장 C++ 단위 테스트(`DalZipShellTest`) 통과, `npm run check`(TypeScript/Vite/Clippy) 통과.
+- 구조 후속: ZIP 작성 경로를 `src-tauri/src/zip_writer.rs`로 분리하고, Tauri `create_archive` 요청을 `CreateArchiveArgs` 구조체로 정리했습니다.
+- 미완·보류: 단일 큰 파일 ZIP 해제 병렬 inflate(zip 리더가 순차 스트림), 압축률 백엔드 교체(zlib-ng/libdeflate/Zopfli), TAR.GZ 병렬 압축(gzip 스트림 호환성), Windows 11 주 컨텍스트 메뉴(MSIX·서명 필요), 코드 서명·공증(인증서 없음), Swift 단위 테스트(Xcode 테스트 타깃 없음).
+
+## 2026-12-20 · v0.1.3 최종 후보 검증
+
+Release 빌드(`compress_bench`, 3회 중앙값, Windows 11 x64 Core i9-13900K 32 논리 프로세서) 기준입니다. 모두 같은 256MiB `big`, 128MiB `mixed` 데이터입니다.
+
+| 항목 | 1차 후보 | 최종 후보 | 비고 |
+| --- | ---: | ---: | --- |
+| ZIP 256MiB 단일 파일, 빠르게(1) | 0.384초 | 0.249초 | 첫 실행 콜드 캐시 1.071초. Bandizip 0.420초 |
+| ZIP 256MiB 단일 파일, 표준(6) | 0.469초 | 0.306초 | Bandizip 0.416초 |
+| AES-256 ZIP 256MiB 단일 파일, 빠르게(1) | - | 0.288초 | ASCII 비밀번호, `bz t` All OK |
+| AES-256 ZIP 256MiB 단일 파일, 표준(6) | - | 0.384초 | Bandizip `bz t` All OK·해제 트리 일치 |
+| 7Z 128MiB mixed 32파일(1) | 1.710초 | 1.472초 | 파일별 독립 블록 병렬, `bz t` All OK |
+| 7Z 256MiB 단일 파일(1) | 5.059초 | 2.782초 | LZMA2 MT 스레드 상한 32, `bz t` All OK |
+
+- ZIP 1-pass는 읽기 스레드 prefetch(`sync_channel` 2, 16청크 window)로 압축·쓰기와 읽기를 겹칩니다. AES-256 단일 파일도 같은 병렬 경로에서 PBKDF2-HMAC-SHA1 키 유도 후 청크별 AES-CTR 암호화와 HMAC-SHA1 인증 코드를 적용합니다.
+- 7Z는 코어 수 기준 MT 상한(레벨 9는 16, 그 외 32)을 두고, 파일 수가 적을 때 남는 스레드를 파일별 LZMA2 MT에 배분합니다.
+- 최종 Rust 테스트 31개, Vitest 12개, Windows 탐색기 확장 C++ 테스트, `npm run check` 통과. Release 바이너리는 최종 코드 기준으로 다시 빌드했습니다.

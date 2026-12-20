@@ -820,16 +820,21 @@ checksum = "52560adf09603e58c9a7ee1fe1dcb95a16927b17c127f0ac02d6e768a0e25bc1"
 name = "dalzip"
 version = "0.1.2"
 dependencies = [
+ "aes 0.8.4",
  "blake3",
  "bzip2",
  "core-foundation 0.10.1",
  "crc32fast",
  "flate2",
+ "getrandom 0.3.4",
+ "hmac",
  "lzma-rust2 0.13.0",
+ "pbkdf2",
  "rayon",
  "serde",
  "serde_json",
  "sevenz-rust2",
+ "sha1",
  "tar",
  "tauri",
  "tauri-build",
@@ -842,6 +847,7 @@ dependencies = [
  "unrar_sys",
  "walkdir",
  "winreg",
+ "zeroize",
  "zip 6.0.0",
  "zstd",
 ]

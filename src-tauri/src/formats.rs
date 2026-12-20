@@ -1,7 +1,8 @@
 use crate::archive::{
-    self, err, safe_name, validate_paths, Entry, Info, Outcome, Placement, Progress, Result, Task,
-    BUFFER, MAX_ENTRIES,
+    self, err, safe_name, validate_paths, verify_source, Entry, Info, Item, Outcome, Placement,
+    Progress, Result, Task, BUFFER, MAX_ENTRIES, PASSWORD_INCORRECT, PASSWORD_REQUIRED,
 };
+use rayon::prelude::*;
 use std::{
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Write},
@@ -58,10 +59,8 @@ impl<R: Read> Read for Bounded<R> {
 }
 fn sz_error(error: sevenz_rust2::Error) -> String {
     match error {
-        sevenz_rust2::Error::PasswordRequired => "PASSWORD_REQUIRED".into(),
-        sevenz_rust2::Error::MaybeBadPassword(_) => {
-            "암호가 틀리거나 암호화 데이터가 손상되었습니다.".into()
-        }
+        sevenz_rust2::Error::PasswordRequired => PASSWORD_REQUIRED.into(),
+        sevenz_rust2::Error::MaybeBadPassword(_) => PASSWORD_INCORRECT.into(),
         _ => err(error),
     }
 }
@@ -332,7 +331,7 @@ pub fn extract(
     match format.as_str() {
         "7z" => {
             if password.is_none() && info.entries.iter().any(|entry| entry.encrypted) {
-                return Err("PASSWORD_REQUIRED".into());
+                return Err(PASSWORD_REQUIRED.into());
             }
             let mut reader = sevenz_rust2::ArchiveReader::open(path, password.unwrap_or("").into())
                 .map_err(sz_error)?;
@@ -409,48 +408,209 @@ impl Read for Source<'_> {
         Ok(count)
     }
 }
-pub fn write_archive(
+const SEVENZ_MT_MIN: u64 = 8 * 1024 * 1024;
+const SEVENZ_BATCH_BYTES: u64 = 256 * 1024 * 1024;
+// LZMA2 MT 스레드 상한입니다. 레벨 9는 사전이 커서 메모리를 고려해 낮춥니다.
+fn sevenz_mt_thread_limit(level: i64) -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1);
+    if level >= 9 {
+        cores.min(16)
+    } else {
+        cores.min(32)
+    }
+}
+fn sevenz_file_mt(size: u64, max_threads: usize) -> Option<(usize, u64)> {
+    let threads = max_threads.min((size / (2 * 1024 * 1024)).max(1) as usize);
+    if threads <= 1 {
+        return None;
+    }
+    Some((threads, (size / threads as u64).max(1024 * 1024)))
+}
+// 폴더(파일)마다 새 메서드를 만들어 AES salt/IV를 재사용하지 않습니다.
+fn sevenz_methods(
+    level: i64,
+    password: Option<&str>,
+    mt: Option<(usize, u64)>,
+) -> Vec<sevenz_rust2::EncoderConfiguration> {
+    let mut methods = Vec::new();
+    if let Some(password) = password {
+        methods.push(sevenz_rust2::encoder_options::AesEncoderOptions::new(password.into()).into());
+    }
+    methods.push(if level == 0 {
+        sevenz_rust2::EncoderMethod::COPY.into()
+    } else {
+        let lzma = match mt {
+            Some((threads, chunk_size)) => {
+                sevenz_rust2::encoder_options::Lzma2Options::from_level_mt(
+                    level as u32,
+                    threads.max(1) as u32,
+                    chunk_size,
+                )
+            }
+            None => sevenz_rust2::encoder_options::Lzma2Options::from_level(level as u32),
+        };
+        sevenz_rust2::EncoderConfiguration::new(sevenz_rust2::EncoderMethod::LZMA2)
+            .with_options(sevenz_rust2::encoder_options::EncoderOptions::Lzma2(lzma))
+    });
+    methods
+}
+pub(crate) fn write_archive(
     output: &mut File,
-    items: &[(PathBuf, String, bool, u64)],
+    items: &[Item],
     format: &str,
     level: i64,
     task: &Task<'_>,
     password: Option<&str>,
+    encrypt_header: bool,
 ) -> Result<()> {
     if format == "7z" {
         let mut writer = sevenz_rust2::ArchiveWriter::new(BufWriter::with_capacity(BUFFER, output))
             .map_err(err)?;
-        let mut methods: Vec<sevenz_rust2::EncoderConfiguration> = Vec::new();
-        if let Some(password) = password {
-            methods.push(
-                sevenz_rust2::encoder_options::AesEncoderOptions::new(password.into()).into(),
-            );
-            // ZIP처럼 파일 목록은 보이고 내용만 AES로 보호합니다.
-            writer.set_encrypt_header(false);
-        }
-        methods.push(if level == 0 {
-            sevenz_rust2::EncoderMethod::COPY.into()
-        } else {
-            sevenz_rust2::EncoderConfiguration::new(sevenz_rust2::EncoderMethod::LZMA2)
-                .with_options(sevenz_rust2::encoder_options::EncoderOptions::Lzma2(
-                    sevenz_rust2::encoder_options::Lzma2Options::from_level(level as u32),
-                ))
-        });
-        writer.set_content_methods(methods);
-        for (path, name, directory, size) in items {
-            task.check()?;
-            let entry = sevenz_rust2::ArchiveEntry::from_path(path, name.clone());
-            let source = if *directory {
-                None
-            } else {
-                Some(Source {
-                    file: File::open(path).map_err(err)?,
+        writer.set_encrypt_header(password.is_some() && encrypt_header);
+        writer.set_content_methods(sevenz_methods(level, password, None));
+        let file_count = items.iter().filter(|item| !item.directory).count();
+        let single_size = items
+            .iter()
+            .find(|item| !item.directory)
+            .map_or(0, |item| item.size);
+        let parallel_files = level != 0
+            && sevenz_mt_thread_limit(level) > 1
+            && (file_count >= 2 || (file_count == 1 && single_size >= SEVENZ_MT_MIN));
+        if parallel_files && file_count == 1 {
+            // 단일 큰 파일은 LZMA2 내부 청크 병렬로 압축합니다.
+            let (threads, chunk_size) = sevenz_file_mt(single_size, sevenz_mt_thread_limit(level))
+                .unwrap_or((1, single_size.max(1024 * 1024)));
+            for item in items {
+                task.check()?;
+                verify_source(item)?;
+                let entry = sevenz_rust2::ArchiveEntry::from_path(&item.path, item.name.clone());
+                if item.directory {
+                    writer
+                        .push_archive_entry(entry, None::<Source>)
+                        .map_err(err)?;
+                    continue;
+                }
+                let methods = std::sync::Arc::new(sevenz_methods(
+                    level,
+                    password,
+                    Some((threads, chunk_size)),
+                ));
+                let source = Source {
+                    file: File::open(&item.path).map_err(err)?,
                     task,
-                    name,
-                    remaining: *size,
-                })
+                    name: &item.name,
+                    remaining: item.size,
+                };
+                let block = sevenz_rust2::prepare_block(
+                    methods,
+                    vec![entry],
+                    vec![sevenz_rust2::SourceReader::new(source)],
+                )
+                .map_err(err)?;
+                verify_source(item)?;
+                writer.push_prepared_block(block).map_err(err)?;
+            }
+        } else if parallel_files {
+            // 파일별 독립 블록을 병렬 압축한 뒤 원래 순서대로 기록합니다.
+            archive::ensure_rayon_pool();
+            let thread_limit = sevenz_mt_thread_limit(level);
+            let file_threads = if file_count >= 2 && file_count < thread_limit {
+                (thread_limit / file_count).max(1)
+            } else {
+                1
             };
-            writer.push_archive_entry(entry, source).map_err(err)?;
+            let window = archive::thread_count().max(1) * 2;
+            let mut start = 0usize;
+            while start < items.len() {
+                task.check()?;
+                let mut end = start;
+                let mut bytes = 0u64;
+                let mut files = 0usize;
+                while end < items.len() && end - start < window {
+                    let item = &items[end];
+                    if !item.directory {
+                        if files > 0 && bytes.saturating_add(item.size) > SEVENZ_BATCH_BYTES {
+                            break;
+                        }
+                        bytes = bytes.saturating_add(item.size);
+                        files += 1;
+                    }
+                    end += 1;
+                }
+                if end == start {
+                    end += 1;
+                }
+                let batch = &items[start..end];
+                let results: Vec<Result<Option<sevenz_rust2::PreparedBlock>>> = batch
+                    .par_iter()
+                    .map(|item| -> Result<Option<sevenz_rust2::PreparedBlock>> {
+                        task.check()?;
+                        verify_source(item)?;
+                        if item.directory {
+                            return Ok(None);
+                        }
+                        let mt = sevenz_file_mt(item.size, file_threads);
+                        let methods = std::sync::Arc::new(sevenz_methods(level, password, mt));
+                        let entry =
+                            sevenz_rust2::ArchiveEntry::from_path(&item.path, item.name.clone());
+                        let source = Source {
+                            file: File::open(&item.path).map_err(err)?,
+                            task,
+                            name: &item.name,
+                            remaining: item.size,
+                        };
+                        let block = sevenz_rust2::prepare_block(
+                            methods,
+                            vec![entry],
+                            vec![sevenz_rust2::SourceReader::new(source)],
+                        )
+                        .map_err(err)?;
+                        verify_source(item)?;
+                        Ok(Some(block))
+                    })
+                    .collect();
+                for (item, result) in batch.iter().zip(results) {
+                    task.check()?;
+                    match result? {
+                        Some(block) => {
+                            writer.push_prepared_block(block).map_err(err)?;
+                        }
+                        None => {
+                            let entry = sevenz_rust2::ArchiveEntry::from_path(
+                                &item.path,
+                                item.name.clone(),
+                            );
+                            writer
+                                .push_archive_entry(entry, None::<Source>)
+                                .map_err(err)?;
+                        }
+                    }
+                }
+                start = end;
+            }
+        } else {
+            for item in items {
+                task.check()?;
+                verify_source(item)?;
+                let entry = sevenz_rust2::ArchiveEntry::from_path(&item.path, item.name.clone());
+                if item.directory {
+                    writer
+                        .push_archive_entry(entry, None::<Source>)
+                        .map_err(err)?;
+                    continue;
+                }
+                writer.set_content_methods(sevenz_methods(level, password, None));
+                let source = Some(Source {
+                    file: File::open(&item.path).map_err(err)?,
+                    task,
+                    name: &item.name,
+                    remaining: item.size,
+                });
+                writer.push_archive_entry(entry, source).map_err(err)?;
+                verify_source(item)?;
+            }
         }
         writer.finish().map_err(err)?.flush().map_err(err)?;
     } else {
@@ -459,23 +619,26 @@ pub fn write_archive(
             flate2::Compression::new(level as u32),
         );
         let mut tar = tar::Builder::new(gz);
-        for (path, name, directory, size) in items {
+        for item in items {
             task.check()?;
+            verify_source(item)?;
             let mut header = tar::Header::new_gnu();
-            header.set_metadata(&fs::metadata(path).map_err(err)?);
-            header.set_size(*size);
+            header.set_metadata(&fs::metadata(&item.path).map_err(err)?);
+            header.set_size(item.size);
             header.set_cksum();
-            if *directory {
-                tar.append_data(&mut header, name, io::empty())
+            if item.directory {
+                tar.append_data(&mut header, &item.name, io::empty())
                     .map_err(err)?;
             } else {
                 let source = Source {
-                    file: File::open(path).map_err(err)?,
+                    file: File::open(&item.path).map_err(err)?,
                     task,
-                    name,
-                    remaining: *size,
+                    name: &item.name,
+                    remaining: item.size,
                 };
-                tar.append_data(&mut header, name, source).map_err(err)?;
+                tar.append_data(&mut header, &item.name, source)
+                    .map_err(err)?;
+                verify_source(item)?;
             }
         }
         tar.into_inner()
@@ -504,9 +667,11 @@ mod tests {
             archive::create_as(
                 std::slice::from_ref(&source),
                 &output,
-                1,
-                format,
-                None,
+                archive::CreateOptions {
+                    level: 1,
+                    format,
+                    ..Default::default()
+                },
                 &cancel,
                 &|_| {},
             )
@@ -546,14 +711,25 @@ mod tests {
         fs::write(source.join("b.txt"), b"second file").unwrap();
         fs::write(source.join("photo.jpg"), vec![3u8; 8192]).unwrap();
         let cancel = AtomicBool::new(false);
-        for (format, level) in [("zip", 1), ("zip", 0), ("7z", 1), ("7z", 0)] {
-            let output = temp.path().join(format!("secret-{format}-{level}.{format}"));
+        for (label, format, level, zip_crypto) in [
+            ("zip-aes", "zip", 1, false),
+            ("zip-aes-store", "zip", 0, false),
+            ("zip-zipcrypto", "zip", 1, true),
+            ("zip-zipcrypto-store", "zip", 0, true),
+            ("7z", "7z", 1, false),
+            ("7z-store", "7z", 0, false),
+        ] {
+            let output = temp.path().join(format!("secret-{label}.{format}"));
             archive::create_as(
                 std::slice::from_ref(&source),
                 &output,
-                level,
-                format,
-                Some("달베어-암호"),
+                archive::CreateOptions {
+                    level,
+                    format,
+                    password: Some("달베어-암호"),
+                    zip_crypto,
+                    ..Default::default()
+                },
                 &cancel,
                 &|_| {},
             )
@@ -561,7 +737,7 @@ mod tests {
             let info = inspect(&output, None, 1 << 24).unwrap();
             assert!(
                 info.entries.iter().any(|entry| entry.encrypted),
-                "{format} {level} encrypted flag"
+                "{label} encrypted flag"
             );
             // 암호가 없으면 PASSWORD_REQUIRED로 거부합니다.
             assert_eq!(
@@ -576,11 +752,11 @@ mod tests {
                 )
                 .err()
                 .unwrap(),
-                "PASSWORD_REQUIRED",
-                "{format} {level} without password"
+                PASSWORD_REQUIRED,
+                "{label} without password"
             );
-            // 틀린 암호로는 풀리지 않습니다.
-            assert!(
+            // 틀린 암호는 PASSWORD_INCORRECT로 구분합니다.
+            assert_eq!(
                 extract(
                     &output,
                     temp.path(),
@@ -590,8 +766,10 @@ mod tests {
                     &|_| {},
                     Placement::Separate,
                 )
-                .is_err(),
-                "{format} {level} wrong password"
+                .err()
+                .unwrap(),
+                PASSWORD_INCORRECT,
+                "{label} wrong password"
             );
             let out = extract(
                 &output,
@@ -607,19 +785,43 @@ mod tests {
             assert_eq!(
                 fs::read(root.join("비밀자료/a.txt")).unwrap(),
                 "암호 걸린 내용 ".repeat(2000).as_bytes(),
-                "{format} {level} a.txt"
+                "{label} a.txt"
             );
             assert_eq!(
                 fs::read(root.join("비밀자료/b.txt")).unwrap(),
                 b"second file",
-                "{format} {level} b.txt"
+                "{label} b.txt"
             );
             assert_eq!(
                 fs::read(root.join("비밀자료/photo.jpg")).unwrap(),
                 vec![3u8; 8192],
-                "{format} {level} photo.jpg"
+                "{label} photo.jpg"
             );
-            // 원본 정리 검증도 같은 암호로 해제해 비교합니다.
+            if format == "zip" {
+                // 병렬 AES ZIP도 중앙 디렉터리 메서드가 99(AES)로 유지되어야 합니다.
+                let bytes = fs::read(&output).unwrap();
+                let mut offset = 0usize;
+                let mut aes_entries = 0usize;
+                while let Some(position) = bytes[offset..]
+                    .windows(4)
+                    .position(|window| window == 0x0201_4b50u32.to_le_bytes())
+                {
+                    let start = offset + position;
+                    let method = u16::from_le_bytes([bytes[start + 10], bytes[start + 11]]);
+                    if method == 99 {
+                        aes_entries += 1;
+                    } else if !zip_crypto && method != 0 {
+                        panic!("{label}: unexpected central method {method}");
+                    }
+                    offset = start + 4;
+                }
+                let file_count = info.entries.iter().filter(|entry| !entry.directory).count();
+                assert_eq!(
+                    aes_entries,
+                    if zip_crypto { 0 } else { file_count },
+                    "{label} central method"
+                );
+            }
             crate::verification::verify_sources(
                 std::slice::from_ref(&source),
                 &output,
@@ -632,21 +834,111 @@ mod tests {
         }
         // TAR.GZ는 암호 설정을 지원하지 않습니다.
         let tgz = temp.path().join("secret.tar.gz");
-        assert!(
-            archive::create_as(
-                std::slice::from_ref(&source),
-                &tgz,
-                1,
-                "tar.gz",
-                Some("암호"),
-                &cancel,
-                &|_| {},
-            )
-            .err()
-            .unwrap()
-            .contains("암호")
-        );
+        assert!(archive::create_as(
+            std::slice::from_ref(&source),
+            &tgz,
+            archive::CreateOptions {
+                level: 1,
+                format: "tar.gz",
+                password: Some("암호"),
+                ..Default::default()
+            },
+            &cancel,
+            &|_| {},
+        )
+        .err()
+        .unwrap()
+        .contains("암호"));
         assert!(!tgz.exists());
+    }
+    #[test]
+    fn sevenz_header_encryption_and_single_file_mt() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("자료");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("a.txt"), "헤더 암호화 ".repeat(1000)).unwrap();
+        fs::write(source.join("b.txt"), b"second").unwrap();
+        let cancel = AtomicBool::new(false);
+        // 헤더까지 암호화하면 목록 열기에도 암호가 필요합니다.
+        let output = temp.path().join("header.7z");
+        archive::create_as(
+            std::slice::from_ref(&source),
+            &output,
+            archive::CreateOptions {
+                level: 1,
+                format: "7z",
+                password: Some("헤더-암호"),
+                encrypt_header: true,
+                ..Default::default()
+            },
+            &cancel,
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            inspect(&output, None, 1 << 24).err().unwrap(),
+            PASSWORD_REQUIRED
+        );
+        assert_eq!(
+            inspect(&output, Some("틀린암호"), 1 << 24).err().unwrap(),
+            PASSWORD_INCORRECT
+        );
+        let info = inspect(&output, Some("헤더-암호"), 1 << 24).unwrap();
+        assert_eq!(
+            info.entries.iter().filter(|entry| !entry.directory).count(),
+            2
+        );
+        let out = extract(
+            &output,
+            temp.path(),
+            Some("헤더-암호"),
+            1 << 24,
+            &cancel,
+            &|_| {},
+            Placement::Separate,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(Path::new(&out.path).join("자료/b.txt")).unwrap(),
+            b"second"
+        );
+        // 8 MiB 이상 단일 파일은 LZMA2 청크 병렬(MT)로 압축합니다.
+        let big = temp.path().join("big.txt");
+        let line = "DalZip 7Z 병렬 압축 테스트 데이터 0123456789\n";
+        let data = line.repeat((9 * 1024 * 1024) / line.len() + 1);
+        fs::write(&big, &data).unwrap();
+        let mt = temp.path().join("mt.7z");
+        archive::create_as(
+            std::slice::from_ref(&big),
+            &mt,
+            archive::CreateOptions {
+                level: 1,
+                format: "7z",
+                ..Default::default()
+            },
+            &cancel,
+            &|_| {},
+        )
+        .unwrap();
+        let info = inspect(&mt, None, 1 << 30).unwrap();
+        assert_eq!(
+            info.entries.iter().filter(|entry| !entry.directory).count(),
+            1
+        );
+        let out = extract(
+            &mt,
+            temp.path(),
+            None,
+            1 << 30,
+            &cancel,
+            &|_| {},
+            Placement::Separate,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(Path::new(&out.path).join("big.txt")).unwrap(),
+            data.as_bytes()
+        );
     }
     #[test]
     fn targz_named_and_here_placements_publish_atomically() {
@@ -659,9 +951,11 @@ mod tests {
         archive::create_as(
             std::slice::from_ref(&source),
             &output,
-            1,
-            "tar.gz",
-            None,
+            archive::CreateOptions {
+                level: 1,
+                format: "tar.gz",
+                ..Default::default()
+            },
             &cancel,
             &|_| {},
         )
@@ -822,6 +1116,36 @@ mod tests {
                 data
             );
         }
+        let encrypted =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/encrypted.rar");
+        assert_eq!(
+            extract(
+                &encrypted,
+                temp.path(),
+                None,
+                10000,
+                &cancel,
+                &|_| {},
+                Placement::Separate,
+            )
+            .err()
+            .unwrap(),
+            PASSWORD_REQUIRED
+        );
+        assert_eq!(
+            extract(
+                &encrypted,
+                temp.path(),
+                Some("틀린암호"),
+                10000,
+                &cancel,
+                &|_| {},
+                Placement::Separate,
+            )
+            .err()
+            .unwrap(),
+            PASSWORD_INCORRECT
+        );
     }
     #[test]
     fn tar_symlink_is_rejected() {

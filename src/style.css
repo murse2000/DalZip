@@ -12,9 +12,22 @@
 .update-notes { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; max-height: 200px; overflow: auto; color: #b9c8dd; }
 .update-status { color: #91d7ff; }
 .password-option { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; padding: 0 0 20px; border-bottom: 1px solid var(--line); }
-.password-option label { display: flex; flex-direction: column; gap: 10px; color: #8da4c3; font-size: 11px; }
-.password-option label span { color: #5f7a9f; font-size: 10px; }
-.password-option input { width: 320px; background: #151e31; border: 1px solid var(--line); border-radius: 10px; padding: 11px 13px; font-size: 12px; color: inherit; outline: none; }
+.password-fields { display: flex; align-items: flex-end; gap: 14px; flex-wrap: wrap; }
+.password-fields label { display: flex; flex-direction: column; gap: 8px; color: #8da4c3; font-size: 11px; }
+.password-fields label > span:not(.password-input) { color: #5f7a9f; font-size: 10px; }
+.password-input { display: flex; align-items: center; gap: 6px; }
+.password-option input { width: 220px; background: #151e31; border: 1px solid var(--line); border-radius: 10px; padding: 11px 13px; font-size: 12px; color: inherit; outline: none; }
 .password-option input:focus { border-color: #7ca8ec; }
 .password-option input:disabled { opacity: .45; }
+.password-input .icon-button { width: 34px; height: 34px; border: 1px solid var(--line); border-radius: 10px; background: #151e31; }
+.password-info { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+.password-info label { display: flex; flex-direction: column; gap: 8px; color: #8da4c3; font-size: 11px; }
+.password-info select { min-width: 190px; }
 .password-option p { margin: 0; max-width: 360px; text-align: right; line-height: 1.7; }
+.option-toggle.inline { margin: 0; }
+.job-batch { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; display: flex; flex-direction: column; gap: 6px; color: #9fb4d1; font-size: 11px; }
+.batch-error { display: flex; align-items: flex-start; gap: 6px; margin: 0; color: #f3a7a7; font-size: 11px; line-height: 1.5; }
+.batch-error svg { width: 13px; height: 13px; flex-shrink: 0; margin-top: 2px; }
+.batch-error b { color: #ffd0d0; font-weight: 500; margin-right: 6px; word-break: break-all; }
+.batch-error em { font-style: normal; color: #e0a0a0; word-break: break-word; }
+.job-heading .failed { color: #f3a7a7; }

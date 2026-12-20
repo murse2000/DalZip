@@ -5,6 +5,7 @@ mod rar;
 mod updater;
 mod verification;
 mod zip_reader;
+mod zip_writer;
 use std::{
     path::PathBuf,
     sync::{
@@ -109,18 +110,37 @@ async fn extract_archive(
     .await
     .map_err(|e| e.to_string())?
 }
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn create_archive(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, State>,
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateArchiveArgs {
     sources: Vec<String>,
     output: String,
     level: i64,
     format: String,
+    #[serde(default)]
     trash_after: bool,
     password: Option<String>,
+    #[serde(default)]
+    zip_crypto: bool,
+    #[serde(default)]
+    encrypt_header: bool,
+}
+#[tauri::command]
+async fn create_archive(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, State>,
+    args: CreateArchiveArgs,
 ) -> Result<archive::Outcome, String> {
+    let CreateArchiveArgs {
+        sources,
+        output,
+        level,
+        format,
+        trash_after,
+        password,
+        zip_crypto,
+        encrypt_header,
+    } = args;
     let password = password.filter(|value| !value.is_empty());
     let guard = begin(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -129,9 +149,13 @@ async fn create_archive(
         let outcome = archive::create_as(
             &sources,
             &PathBuf::from(output),
-            level,
-            &format,
-            password.as_deref(),
+            archive::CreateOptions {
+                level,
+                format: &format,
+                password: password.as_deref(),
+                encrypt_header,
+                zip_crypto,
+            },
             &_guard.0.cancel,
             &|p| {
                 let _ = app.emit("progress", p);
@@ -278,6 +302,28 @@ mod tests {
     use super::*;
     fn args(value: &[&str]) -> Vec<String> {
         value.iter().map(|v| v.to_string()).collect()
+    }
+    #[test]
+    fn parses_create_archive_request_fields() {
+        let request: CreateArchiveArgs = serde_json::from_str(
+            r#"{"sources":["a.txt"],"output":"a.zip","level":6,"format":"zip","trashAfter":true,"password":"pw","zipCrypto":true,"encryptHeader":false}"#,
+        )
+        .unwrap();
+        assert_eq!(request.sources, ["a.txt"]);
+        assert_eq!(request.output, "a.zip");
+        assert_eq!(request.level, 6);
+        assert_eq!(request.format, "zip");
+        assert!(request.trash_after);
+        assert_eq!(request.password.as_deref(), Some("pw"));
+        assert!(request.zip_crypto);
+        assert!(!request.encrypt_header);
+        let defaults: CreateArchiveArgs =
+            serde_json::from_str(r#"{"sources":[],"output":"a.7z","level":1,"format":"7z"}"#)
+                .unwrap();
+        assert!(!defaults.trash_after);
+        assert!(!defaults.zip_crypto);
+        assert!(!defaults.encrypt_header);
+        assert!(defaults.password.is_none());
     }
     #[test]
     fn parses_shell_actions_and_paths() {
