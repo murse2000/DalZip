@@ -24,22 +24,11 @@ final class DalZipFinderSync: FIFinderSync {
             let hereItem = NSMenuItem(title: "현재 폴더에 압축 풀기", action: #selector(extractHere(_:)), keyEquivalent: "")
             hereItem.image = NSImage(systemSymbolName: "arrow.down.doc", accessibilityDescription: "현재 폴더에 압축 풀기")
             menu.addItem(hereItem)
-            let extractItem = NSMenuItem(title: "\(archiveStem(first)) 압축 풀기", action: #selector(extractTo(_:)), keyEquivalent: "")
+            let extractItem = NSMenuItem(title: "\(dalzipArchiveStem(first)) 압축 풀기", action: #selector(extractTo(_:)), keyEquivalent: "")
             extractItem.image = NSImage(systemSymbolName: "folder", accessibilityDescription: "압축 풀기")
             menu.addItem(extractItem)
         }
         return menu
-    }
-
-    // 앱의 archive_stem과 같은 규칙으로 "이름 압축 풀기" 폴더명을 만듭니다.
-    private func archiveStem(_ url: URL) -> String {
-        let name = url.lastPathComponent
-        let lower = name.lowercased()
-        for suffix in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] where lower.hasSuffix(suffix) && name.count > suffix.count {
-            return String(name.dropLast(suffix.count))
-        }
-        let stem = url.deletingPathExtension().lastPathComponent
-        return stem.isEmpty ? name : stem
     }
 
     @objc func compress(_ sender: Any?) { sendSelection(action: "compress") }

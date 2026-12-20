@@ -1,13 +1,20 @@
 use crate::archive::{
-    self, err, safe_name, validate_paths, verify_source, Entry, Info, Item, Outcome, Placement,
-    Progress, Result, Task, BUFFER, MAX_ENTRIES, PASSWORD_INCORRECT, PASSWORD_REQUIRED,
+    self, err, safe_name, validate_paths, verify_source, Entry, ExtractOptions, Info, Item,
+    NameEncoding, Outcome, Placement, Progress, Result, Task, VerifyIssue, VerifyReport, BUFFER,
+    MAX_ENTRIES, PASSWORD_INCORRECT, PASSWORD_REQUIRED,
 };
+use crate::split::ResolvedArchive;
 use rayon::prelude::*;
 use std::{
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{
+        atomic::AtomicBool,
+        mpsc::{self, SyncSender},
+        Arc, Mutex,
+    },
     time::Instant,
 };
 
@@ -117,16 +124,30 @@ fn check_entries(entries: &[Entry], limit: u64) -> Result<u64> {
     Ok(total)
 }
 pub fn inspect(path: &Path, password: Option<&str>, limit: u64) -> Result<Info> {
+    inspect_with_encoding(path, password, limit, NameEncoding::Auto)
+}
+pub fn inspect_with_encoding(
+    path: &Path,
+    password: Option<&str>,
+    limit: u64,
+    encoding: NameEncoding,
+) -> Result<Info> {
+    let resolved = ResolvedArchive::open(path)?;
+    let work_path = resolved.path.as_path();
     let password = password.filter(|value| !value.is_empty());
-    let format = kind(path);
+    let format = kind(work_path);
     if format == "zip" || format == "zipx" {
-        return archive::inspect(path);
+        let mut info = archive::inspect_with_encoding(work_path, encoding)?;
+        info.path = path.to_string_lossy().into();
+        info.archive_size = resolved.archive_size;
+        return Ok(info);
     }
     let mut size_known = true;
     let entries = match format.as_str() {
         "7z" => {
-            let reader = sevenz_rust2::ArchiveReader::open(path, password.unwrap_or("").into())
-                .map_err(sz_error)?;
+            let reader =
+                sevenz_rust2::ArchiveReader::open(work_path, password.unwrap_or("").into())
+                    .map_err(sz_error)?;
             if reader.archive().files.len() > MAX_ENTRIES {
                 return Err("항목 수가 안전 한도를 초과했습니다.".into());
             }
@@ -146,10 +167,10 @@ pub fn inspect(path: &Path, password: Option<&str>, limit: u64) -> Result<Info> 
                 })
                 .collect::<Result<Vec<_>>>()?
         }
-        "rar" => crate::rar::inspect(path, password)?,
+        "rar" => crate::rar::inspect(work_path, password)?,
         v if v.starts_with("tar") => {
             let mut tar = tar::Archive::new(Bounded {
-                reader: decoder(path, &format)?,
+                reader: decoder(work_path, &format)?,
                 remaining: limit.saturating_add(64 * 1024 * 1024),
             });
             let mut entries = Vec::new();
@@ -169,13 +190,13 @@ pub fn inspect(path: &Path, password: Option<&str>, limit: u64) -> Result<Info> 
         "gz" | "bz2" | "xz" | "zst" => {
             size_known = false;
             vec![Entry {
-                name: path
+                name: work_path
                     .file_stem()
                     .and_then(|v| v.to_str())
                     .unwrap_or("file")
                     .into(),
                 size: 0,
-                compressed: fs::metadata(path).map_err(err)?.len(),
+                compressed: resolved.archive_size,
                 directory: false,
                 encrypted: false,
             }]
@@ -189,7 +210,7 @@ pub fn inspect(path: &Path, password: Option<&str>, limit: u64) -> Result<Info> 
         path: path.to_string_lossy().into(),
         entries,
         total_size,
-        archive_size: fs::metadata(path).map_err(err)?.len(),
+        archive_size: resolved.archive_size,
     })
 }
 
@@ -205,6 +226,10 @@ pub(crate) struct Sink<'a> {
     current: u64,
     name: String,
     paths: Vec<(PathBuf, bool)>,
+    selected: Option<&'a HashSet<usize>>,
+    selection_by_name: Option<&'a HashSet<String>>,
+    seen: usize,
+    skip: bool,
 }
 impl<'a> Sink<'a> {
     fn new(
@@ -213,6 +238,7 @@ impl<'a> Sink<'a> {
         limit: u64,
         cancel: &'a AtomicBool,
         emit: &'a (dyn Fn(Progress) + Sync),
+        selected: Option<&'a HashSet<usize>>,
     ) -> Self {
         Self {
             root,
@@ -225,9 +251,24 @@ impl<'a> Sink<'a> {
             current: 0,
             name: String::new(),
             paths: Vec::new(),
+            selected,
+            selection_by_name: None,
+            seen: 0,
+            skip: false,
         }
     }
     pub(crate) fn start(&mut self, entry: &Entry, known: bool) -> Result<()> {
+        let index = self.seen;
+        self.seen += 1;
+        self.skip = if let Some(names) = self.selection_by_name {
+            !names.contains(&entry.name)
+        } else {
+            self.selected
+                .is_some_and(|selected| !selected.contains(&index))
+        };
+        if self.skip {
+            return self.task.check();
+        }
         self.task.check()?;
         let relative = safe_name(&entry.name)?;
         self.paths.push((relative.clone(), entry.directory));
@@ -257,6 +298,9 @@ impl<'a> Sink<'a> {
     }
     pub(crate) fn write(&mut self, data: &[u8]) -> Result<()> {
         self.task.check()?;
+        if self.skip {
+            return Ok(());
+        }
         self.current = self
             .current
             .checked_add(data.len() as u64)
@@ -277,6 +321,9 @@ impl<'a> Sink<'a> {
         Ok(())
     }
     pub(crate) fn finish_entry(&mut self) -> Result<()> {
+        if self.skip {
+            return self.task.check();
+        }
         if let Some(mut output) = self.output.take() {
             if self.expected.is_some_and(|n| self.current != n) {
                 return Err("해제된 파일 크기가 일치하지 않습니다.".into());
@@ -286,6 +333,9 @@ impl<'a> Sink<'a> {
         self.task.check()
     }
     fn copy(&mut self, input: &mut dyn Read) -> Result<()> {
+        if self.skip {
+            return self.task.check();
+        }
         let mut buffer = vec![0; BUFFER];
         loop {
             self.task.check()?;
@@ -307,15 +357,63 @@ pub fn extract(
     emit: &(dyn Fn(Progress) + Sync),
     placement: Placement,
 ) -> Result<Outcome> {
-    let format = kind(path);
+    extract_with_options(
+        path,
+        destination,
+        password,
+        limit,
+        cancel,
+        emit,
+        placement,
+        ExtractOptions::default(),
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub fn extract_with_options(
+    path: &Path,
+    destination: &Path,
+    password: Option<&str>,
+    limit: u64,
+    cancel: &AtomicBool,
+    emit: &(dyn Fn(Progress) + Sync),
+    placement: Placement,
+    options: ExtractOptions<'_>,
+) -> Result<Outcome> {
+    let resolved = ResolvedArchive::open(path)?;
+    let work_path = resolved.path.as_path();
+    let format = kind(work_path);
     let password = password.filter(|value| !value.is_empty());
     if format == "zip" || format == "zipx" {
-        return archive::extract(path, destination, password, limit, cancel, emit, placement);
+        return archive::extract_with_options(
+            work_path,
+            destination,
+            password,
+            limit,
+            cancel,
+            emit,
+            placement,
+            options,
+        );
     }
     let start = Instant::now();
-    let info = inspect(path, password, limit)?;
+    let info = inspect_with_encoding(work_path, password, limit, options.encoding)?;
+    if let Some(selected) = options.selected {
+        if selected.is_empty() || selected.iter().any(|index| *index >= info.entries.len()) {
+            return Err("선택한 항목이 올바르지 않습니다.".into());
+        }
+    }
+    let selected_total = match options.selected {
+        Some(selected) => info
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| selected.contains(index))
+            .try_fold(0u64, |sum, (_, entry)| sum.checked_add(entry.size))
+            .ok_or("전체 크기 오버플로")?,
+        None => info.total_size,
+    };
     let parent = destination.canonicalize().map_err(err)?;
-    let stem = archive::archive_stem(path);
+    let stem = archive::archive_stem(work_path);
     let prefix = format!(
         "{}-",
         stem.chars()
@@ -327,14 +425,37 @@ pub fn extract(
         .prefix(&prefix)
         .tempdir_in(&parent)
         .map_err(err)?;
-    let mut sink = Sink::new(staging.path(), info.total_size, limit, cancel, emit);
+    let selected_names: HashSet<String> = options
+        .selected
+        .map(|selected| {
+            info.entries
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| selected.contains(index))
+                .map(|(_, entry)| entry.name.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut sink = Sink::new(
+        staging.path(),
+        selected_total,
+        limit,
+        cancel,
+        emit,
+        options.selected,
+    );
+    if format == "7z" && options.selected.is_some() {
+        // 7Z for_each_entries는 파일 블록을 먼저, 스트림 없는 폴더를 나중에 방문하므로 이름으로 선택합니다.
+        sink.selection_by_name = Some(&selected_names);
+    }
     match format.as_str() {
         "7z" => {
             if password.is_none() && info.entries.iter().any(|entry| entry.encrypted) {
                 return Err(PASSWORD_REQUIRED.into());
             }
-            let mut reader = sevenz_rust2::ArchiveReader::open(path, password.unwrap_or("").into())
-                .map_err(sz_error)?;
+            let mut reader =
+                sevenz_rust2::ArchiveReader::open(work_path, password.unwrap_or("").into())
+                    .map_err(sz_error)?;
             reader.set_thread_count(archive::thread_count() as u32);
             reader
                 .for_each_entries(|entry, data| {
@@ -345,10 +466,10 @@ pub fn extract(
                 })
                 .map_err(sz_error)?;
         }
-        "rar" => crate::rar::extract(path, password, &mut sink)?,
+        "rar" => crate::rar::extract(work_path, password, &mut sink)?,
         v if v.starts_with("tar") => {
             let mut tar = tar::Archive::new(Bounded {
-                reader: decoder(path, &format)?,
+                reader: decoder(work_path, &format)?,
                 remaining: limit.saturating_add(64 * 1024 * 1024),
             });
             for file in tar.entries().map_err(err)? {
@@ -372,7 +493,7 @@ pub fn extract(
         }
         _ => {
             sink.start(&info.entries[0], false)?;
-            sink.copy(&mut decoder(path, &format)?)?;
+            sink.copy(&mut decoder(work_path, &format)?)?;
         }
     }
     validate_paths(&sink.paths)?;
@@ -387,7 +508,215 @@ pub fn extract(
         bytes,
         files,
         seconds: start.elapsed().as_secs_f64(),
+        parts: resolved.parts,
     })
+}
+
+pub fn verify(
+    path: &Path,
+    password: Option<&str>,
+    limit: u64,
+    encoding: NameEncoding,
+) -> Result<VerifyReport> {
+    let resolved = ResolvedArchive::open(path)?;
+    let work_path = resolved.path.as_path();
+    let password = password.filter(|value| !value.is_empty());
+    let format = kind(work_path);
+    if format == "zip" || format == "zipx" {
+        let (checked_files, checked_bytes, issues) =
+            archive::verify_zip(work_path, password, limit, encoding)?;
+        return Ok(VerifyReport {
+            path: path.to_string_lossy().into(),
+            format: "ZIP".into(),
+            checked_files,
+            checked_bytes,
+            ok: issues.is_empty(),
+            issues,
+        });
+    }
+    let info = inspect_with_encoding(work_path, password, limit, encoding)?;
+    let (checked_files, checked_bytes, issues) = match format.as_str() {
+        "7z" => verify_sevenz(work_path, password, limit)?,
+        "rar" => match crate::rar::verify(work_path, password) {
+            Ok(files) => (
+                files,
+                info.entries
+                    .iter()
+                    .filter(|entry| !entry.directory)
+                    .map(|entry| entry.size)
+                    .sum(),
+                Vec::new(),
+            ),
+            Err(error) if error == PASSWORD_REQUIRED || error == PASSWORD_INCORRECT => {
+                return Err(error)
+            }
+            Err(error) => (
+                0,
+                0,
+                vec![VerifyIssue {
+                    name: "RAR".into(),
+                    error,
+                }],
+            ),
+        },
+        v if v.starts_with("tar") => verify_tar(work_path, &format, limit)?,
+        "gz" | "bz2" | "xz" | "zst" => {
+            verify_stream(work_path, &format, &info.entries[0].name, limit)?
+        }
+        _ => return Err("지원하지 않는 검사 형식입니다.".into()),
+    };
+    Ok(VerifyReport {
+        path: path.to_string_lossy().into(),
+        format: info.format,
+        checked_files,
+        checked_bytes,
+        ok: issues.is_empty(),
+        issues,
+    })
+}
+
+fn verify_sevenz(
+    path: &Path,
+    password: Option<&str>,
+    limit: u64,
+) -> Result<(usize, u64, Vec<VerifyIssue>)> {
+    let mut reader =
+        sevenz_rust2::ArchiveReader::open(path, password.unwrap_or("").into()).map_err(sz_error)?;
+    reader.set_thread_count(archive::thread_count() as u32);
+    let mut checked_files = 0usize;
+    let mut checked_bytes = 0u64;
+    let mut issues = Vec::new();
+    let mut buffer = vec![0u8; BUFFER];
+    let result = reader.for_each_entries(|entry, data| {
+        let entry = seven_entry(entry).map_err(io::Error::other)?;
+        if entry.directory {
+            return Ok(true);
+        }
+        checked_files += 1;
+        let mut written = 0u64;
+        loop {
+            let count = data.read(&mut buffer).map_err(io::Error::other)?;
+            if count == 0 {
+                break;
+            }
+            written = written.saturating_add(count as u64);
+            checked_bytes = checked_bytes.saturating_add(count as u64);
+            if checked_bytes > limit || written > entry.size {
+                return Err(sevenz_rust2::Error::from(io::Error::other(
+                    "검사 중 해제 크기가 설정된 한도를 초과했습니다.",
+                )));
+            }
+        }
+        if written != entry.size {
+            return Err(sevenz_rust2::Error::from(io::Error::other(
+                "파일 크기가 압축 메타데이터와 일치하지 않습니다.",
+            )));
+        }
+        Ok(true)
+    });
+    if let Err(error) = result {
+        let message = sz_error(error);
+        if message == PASSWORD_REQUIRED || message == PASSWORD_INCORRECT {
+            return Err(message);
+        }
+        issues.push(VerifyIssue {
+            name: "7Z".into(),
+            error: message,
+        });
+    }
+    Ok((checked_files, checked_bytes, issues))
+}
+
+fn verify_tar(path: &Path, format: &str, limit: u64) -> Result<(usize, u64, Vec<VerifyIssue>)> {
+    let mut checked_files = 0usize;
+    let mut checked_bytes = 0u64;
+    let mut issues = Vec::new();
+    let mut current = String::new();
+    let mut buffer = vec![0u8; BUFFER];
+    let result: Result<()> = (|| {
+        let mut tar = tar::Archive::new(Bounded {
+            reader: decoder(path, format)?,
+            remaining: limit.saturating_add(64 * 1024 * 1024),
+        });
+        for file in tar.entries().map_err(err)? {
+            let mut file = file.map_err(err)?;
+            let entry = tar_entry(&file)?;
+            if entry.name.is_empty() && entry.directory {
+                continue;
+            }
+            if entry.directory {
+                continue;
+            }
+            checked_files += 1;
+            current = entry.name.clone();
+            loop {
+                let count = file
+                    .read(&mut buffer)
+                    .map_err(|error| format!("{}: {error}", current))?;
+                if count == 0 {
+                    break;
+                }
+                checked_bytes = checked_bytes
+                    .checked_add(count as u64)
+                    .ok_or("전체 크기 오버플로")?;
+                if checked_bytes > limit {
+                    return Err("검사 중 해제 크기가 설정된 한도를 초과했습니다.".into());
+                }
+            }
+        }
+        // TAR 끝 블록 뒤의 압축 스트림 체크섬까지 확인합니다.
+        let mut reader = tar.into_inner();
+        loop {
+            if reader.read(&mut buffer).map_err(err)? == 0 {
+                break;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        issues.push(VerifyIssue {
+            name: if current.is_empty() {
+                format.into()
+            } else {
+                current
+            },
+            error,
+        });
+    }
+    Ok((checked_files, checked_bytes, issues))
+}
+
+fn verify_stream(
+    path: &Path,
+    format: &str,
+    name: &str,
+    limit: u64,
+) -> Result<(usize, u64, Vec<VerifyIssue>)> {
+    let mut checked_bytes = 0u64;
+    let mut issues = Vec::new();
+    let mut buffer = vec![0u8; BUFFER];
+    let mut reader = decoder(path, format)?;
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                checked_bytes = checked_bytes
+                    .checked_add(count as u64)
+                    .ok_or("전체 크기 오버플로")?;
+                if checked_bytes > limit {
+                    return Err("검사 중 해제 크기가 설정된 한도를 초과했습니다.".into());
+                }
+            }
+            Err(error) => {
+                issues.push(VerifyIssue {
+                    name: name.into(),
+                    error: error.to_string(),
+                });
+                break;
+            }
+        }
+    }
+    Ok((1, checked_bytes, issues))
 }
 
 struct Source<'a> {
@@ -613,34 +942,62 @@ pub(crate) fn write_archive(
             }
         }
         writer.finish().map_err(err)?.flush().map_err(err)?;
+    } else if format == "tar.zst" {
+        let encoder = zstd::stream::write::Encoder::new(
+            BufWriter::with_capacity(BUFFER, output),
+            level.clamp(1, 22) as i32,
+        )
+        .map_err(err)?;
+        let mut tar = tar::Builder::new(encoder);
+        append_tar_items(&mut tar, items, task)?;
+        tar.into_inner()
+            .map_err(err)?
+            .finish()
+            .map_err(err)?
+            .flush()
+            .map_err(err)?;
+    } else if format == "tar.xz" {
+        let encoder = lzma_rust2::XzWriter::new(
+            BufWriter::with_capacity(BUFFER, output),
+            lzma_rust2::XzOptions::with_preset(level.clamp(0, 9) as u32),
+        )
+        .map_err(err)?;
+        let mut tar = tar::Builder::new(encoder);
+        append_tar_items(&mut tar, items, task)?;
+        tar.into_inner()
+            .map_err(err)?
+            .finish()
+            .map_err(err)?
+            .flush()
+            .map_err(err)?;
+    } else if format == "tar.bz2" {
+        let encoder = bzip2::write::BzEncoder::new(
+            BufWriter::with_capacity(BUFFER, output),
+            bzip2::Compression::new(level.clamp(1, 9) as u32),
+        );
+        let mut tar = tar::Builder::new(encoder);
+        append_tar_items(&mut tar, items, task)?;
+        tar.into_inner()
+            .map_err(err)?
+            .finish()
+            .map_err(err)?
+            .flush()
+            .map_err(err)?;
     } else {
+        let total: u64 = items
+            .iter()
+            .filter(|item| !item.directory)
+            .fold(0u64, |sum, item| sum.saturating_add(item.size));
+        if level > 0 && total >= GZ_PARALLEL_MIN && archive::thread_count() > 1 {
+            write_tar_gz_parallel(output, items, level, task)?;
+            return Ok(());
+        }
         let gz = flate2::write::GzEncoder::new(
             BufWriter::with_capacity(BUFFER, output),
             flate2::Compression::new(level as u32),
         );
         let mut tar = tar::Builder::new(gz);
-        for item in items {
-            task.check()?;
-            verify_source(item)?;
-            let mut header = tar::Header::new_gnu();
-            header.set_metadata(&fs::metadata(&item.path).map_err(err)?);
-            header.set_size(item.size);
-            header.set_cksum();
-            if item.directory {
-                tar.append_data(&mut header, &item.name, io::empty())
-                    .map_err(err)?;
-            } else {
-                let source = Source {
-                    file: File::open(&item.path).map_err(err)?,
-                    task,
-                    name: &item.name,
-                    remaining: item.size,
-                };
-                tar.append_data(&mut header, &item.name, source)
-                    .map_err(err)?;
-                verify_source(item)?;
-            }
-        }
+        append_tar_items(&mut tar, items, task)?;
         tar.into_inner()
             .map_err(err)?
             .finish()
@@ -649,6 +1006,171 @@ pub(crate) fn write_archive(
             .map_err(err)?;
     }
     Ok(())
+}
+
+fn append_tar_items<W: Write>(
+    tar: &mut tar::Builder<W>,
+    items: &[Item],
+    task: &Task<'_>,
+) -> Result<()> {
+    for item in items {
+        task.check()?;
+        verify_source(item)?;
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata(&fs::metadata(&item.path).map_err(err)?);
+        header.set_size(item.size);
+        header.set_cksum();
+        if item.directory {
+            tar.append_data(&mut header, &item.name, io::empty())
+                .map_err(err)?;
+        } else {
+            let source = Source {
+                file: File::open(&item.path).map_err(err)?,
+                task,
+                name: &item.name,
+                remaining: item.size,
+            };
+            tar.append_data(&mut header, &item.name, source)
+                .map_err(err)?;
+            verify_source(item)?;
+        }
+    }
+    Ok(())
+}
+
+// TAR.GZ 병렬 경로입니다. TAR 스트림을 2MiB gzip 멤버로 나눠 압축하고
+// 완성된 멤버를 순서대로 이어 붙입니다. RFC 1952 다중 멤버 gzip입니다.
+const GZ_CHUNK: usize = 2 * 1024 * 1024;
+const GZ_PARALLEL_MIN: u64 = 8 * 1024 * 1024;
+
+struct GzChunkSink {
+    sender: SyncSender<(u64, Vec<u8>)>,
+    buffer: Vec<u8>,
+    index: u64,
+}
+impl GzChunkSink {
+    fn send_chunk(&mut self) -> io::Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let data = std::mem::replace(&mut self.buffer, Vec::with_capacity(GZ_CHUNK));
+        self.sender
+            .send((self.index, data))
+            .map_err(|_| io::Error::other("TAR.GZ 압축 작업이 중단되었습니다."))?;
+        self.index += 1;
+        Ok(())
+    }
+}
+impl Write for GzChunkSink {
+    fn write(&mut self, mut data: &[u8]) -> io::Result<usize> {
+        let total = data.len();
+        while !data.is_empty() {
+            let take = (GZ_CHUNK - self.buffer.len()).min(data.len());
+            self.buffer.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.buffer.len() == GZ_CHUNK {
+                self.send_chunk()?;
+            }
+        }
+        Ok(total)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_tar_gz_parallel(
+    output: &mut File,
+    items: &[Item],
+    level: i64,
+    task: &Task<'_>,
+) -> Result<()> {
+    let workers = archive::thread_count().max(2);
+    std::thread::scope(|scope| -> Result<()> {
+        let (job_tx, job_rx) = mpsc::sync_channel::<(u64, Vec<u8>)>(workers);
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let (result_tx, result_rx) = mpsc::channel::<(u64, Result<Vec<u8>>)>();
+        let writer = scope.spawn(move || -> Result<()> {
+            let mut out = BufWriter::with_capacity(BUFFER, output);
+            let mut next = 0u64;
+            let mut ready: HashMap<u64, Result<Vec<u8>>> = HashMap::new();
+            for (index, result) in result_rx {
+                ready.insert(index, result);
+                while let Some(result) = ready.remove(&next) {
+                    let bytes = result?;
+                    out.write_all(&bytes).map_err(err)?;
+                    next += 1;
+                }
+            }
+            if !ready.is_empty() {
+                return Err("TAR.GZ 압축 결과가 불완전합니다.".into());
+            }
+            out.flush().map_err(err)?;
+            Ok(())
+        });
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let receiver = Arc::clone(&job_rx);
+            let sender = result_tx.clone();
+            handles.push(scope.spawn(move || loop {
+                let job = {
+                    let Ok(queue) = receiver.lock() else {
+                        break;
+                    };
+                    queue.recv()
+                };
+                let Ok((index, data)) = job else {
+                    break;
+                };
+                if let Err(error) = task.check() {
+                    let _ = sender.send((index, Err(error)));
+                    break;
+                }
+                let mut encoder = flate2::write::GzEncoder::new(
+                    Vec::with_capacity(data.len() / 2 + 64),
+                    flate2::Compression::new(level as u32),
+                );
+                let result = encoder
+                    .write_all(&data)
+                    .and_then(|()| encoder.finish())
+                    .map_err(err);
+                if sender.send((index, result)).is_err() {
+                    break;
+                }
+            }));
+        }
+        drop(result_tx);
+        drop(job_rx);
+        let build = (|| -> Result<()> {
+            let sink = GzChunkSink {
+                sender: job_tx,
+                buffer: Vec::with_capacity(GZ_CHUNK),
+                index: 0,
+            };
+            let mut tar = tar::Builder::new(sink);
+            append_tar_items(&mut tar, items, task)?;
+            tar.finish().map_err(err)?;
+            let mut sink = tar.into_inner().map_err(err)?;
+            sink.send_chunk()
+                .map_err(|error| format!("TAR.GZ를 기록하지 못했습니다: {error}"))?;
+            Ok(())
+        })();
+        let mut worker_error = None;
+        for handle in handles {
+            if handle.join().is_err() && worker_error.is_none() {
+                worker_error = Some("TAR.GZ 압축 작업 중 오류가 발생했습니다.".to_string());
+            }
+        }
+        let written = writer
+            .join()
+            .map_err(|_| "TAR.GZ 작성 작업 중 오류가 발생했습니다.".to_string())?;
+        build?;
+        if let Some(error) = worker_error {
+            return Err(error);
+        }
+        written?;
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -941,6 +1463,49 @@ mod tests {
         );
     }
     #[test]
+    fn targz_parallel_members_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("parallel");
+        fs::create_dir(&source).unwrap();
+        let line = "DalZip TAR.GZ 병렬 멤버 압축 테스트 0123456789\n";
+        let data = line.repeat((9 * 1024 * 1024) / line.len() + 1);
+        fs::write(source.join("big.txt"), &data).unwrap();
+        let output = temp.path().join("parallel.tar.gz");
+        let cancel = AtomicBool::new(false);
+        archive::create_as(
+            std::slice::from_ref(&source),
+            &output,
+            archive::CreateOptions {
+                level: 1,
+                format: "tar.gz",
+                ..Default::default()
+            },
+            &cancel,
+            &|_| {},
+        )
+        .unwrap();
+        let bytes = fs::read(&output).unwrap();
+        let members = bytes
+            .windows(3)
+            .filter(|window| *window == [0x1f, 0x8b, 0x08])
+            .count();
+        assert!(members >= 2, "expected multi-member gzip, found {members}");
+        let out = extract(
+            &output,
+            temp.path(),
+            None,
+            1 << 30,
+            &cancel,
+            &|_| {},
+            Placement::Separate,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(Path::new(&out.path).join("parallel/big.txt")).unwrap(),
+            data.as_bytes()
+        );
+    }
+    #[test]
     fn targz_named_and_here_placements_publish_atomically() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("work");
@@ -1228,5 +1793,262 @@ mod tests {
         )
         .is_err());
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn additional_tar_formats_and_split_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("extra");
+        fs::create_dir(&source).unwrap();
+        let text = "DalZip 추가 TAR 포맷 테스트 데이터\n".repeat(2000);
+        fs::write(source.join("data.txt"), &text).unwrap();
+        let cancel = AtomicBool::new(false);
+        for format in ["tar.zst", "tar.xz", "tar.bz2"] {
+            let output = temp.path().join(format!("extra-{format}.{format}"));
+            archive::create_as(
+                std::slice::from_ref(&source),
+                &output,
+                archive::CreateOptions {
+                    level: 1,
+                    format,
+                    ..Default::default()
+                },
+                &cancel,
+                &|_| {},
+            )
+            .unwrap();
+            let info = inspect(&output, None, 1 << 24).unwrap();
+            assert!(!info.entries.is_empty());
+            let out = extract(
+                &output,
+                temp.path(),
+                None,
+                1 << 24,
+                &cancel,
+                &|_| {},
+                Placement::Separate,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read(Path::new(&out.path).join("extra/data.txt")).unwrap(),
+                text.as_bytes(),
+                "{format}"
+            );
+            let report = verify(&output, None, 1 << 24, NameEncoding::Auto).unwrap();
+            assert!(report.ok, "{format}: {:?}", report.issues);
+        }
+        let random = temp.path().join("blob.bin");
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let data: Vec<u8> = (0..400_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        fs::write(&random, &data).unwrap();
+        let split_base = temp.path().join("split.tar.zst");
+        let outcome = archive::create_as(
+            &[random],
+            &split_base,
+            archive::CreateOptions {
+                level: 1,
+                format: "tar.zst",
+                split_size: Some(64 * 1024),
+                ..Default::default()
+            },
+            &cancel,
+            &|_| {},
+        )
+        .unwrap();
+        assert!(outcome.parts >= 2);
+        assert!(outcome.path.ends_with(".001"));
+        let out = extract(
+            Path::new(&outcome.path),
+            temp.path(),
+            None,
+            1 << 24,
+            &cancel,
+            &|_| {},
+            Placement::Separate,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(Path::new(&out.path).join("blob.bin")).unwrap(),
+            data
+        );
+    }
+    #[test]
+    fn selected_extraction_works_for_targz_and_sevenz() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("pick");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("a.txt"), b"alpha").unwrap();
+        fs::write(source.join("b.txt"), b"beta-data").unwrap();
+        let cancel = AtomicBool::new(false);
+        for format in ["tar.gz", "7z"] {
+            let output = temp.path().join(format!("pick-{format}.{format}"));
+            archive::create_as(
+                std::slice::from_ref(&source),
+                &output,
+                archive::CreateOptions {
+                    level: 1,
+                    format,
+                    ..Default::default()
+                },
+                &cancel,
+                &|_| {},
+            )
+            .unwrap();
+            let info = inspect(&output, None, 1 << 24).unwrap();
+            let index = info
+                .entries
+                .iter()
+                .position(|entry| entry.name.ends_with("b.txt"))
+                .unwrap();
+            let selected: HashSet<usize> = [index].into_iter().collect();
+            let out = extract_with_options(
+                &output,
+                temp.path(),
+                None,
+                1 << 24,
+                &cancel,
+                &|_| {},
+                Placement::Separate,
+                ExtractOptions {
+                    encoding: NameEncoding::Auto,
+                    selected: Some(&selected),
+                },
+            )
+            .unwrap();
+            let root = Path::new(&out.path);
+            assert_eq!(out.files, 1, "{format}");
+            assert_eq!(out.bytes, 9, "{format}");
+            assert!(root.join("pick/b.txt").is_file(), "{format}");
+            assert!(!root.join("pick/a.txt").exists(), "{format}");
+        }
+    }
+    #[test]
+    fn verify_detects_corruption_and_handles_passwords() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("verify");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("alpha.txt"), b"verify payload alpha").unwrap();
+        fs::write(source.join("beta.txt"), b"verify payload beta").unwrap();
+        let cancel = AtomicBool::new(false);
+        let zip = temp.path().join("check.zip");
+        archive::create_as(
+            std::slice::from_ref(&source),
+            &zip,
+            archive::CreateOptions {
+                level: 0,
+                format: "zip",
+                ..Default::default()
+            },
+            &cancel,
+            &|_| {},
+        )
+        .unwrap();
+        let report = verify(&zip, None, 1 << 24, NameEncoding::Auto).unwrap();
+        assert!(report.ok);
+        assert_eq!(report.checked_files, 2);
+        assert_eq!(report.checked_bytes, 39);
+        let mut bytes = fs::read(&zip).unwrap();
+        let position = bytes
+            .windows(b"verify payload".len())
+            .position(|window| window == b"verify payload")
+            .unwrap();
+        bytes[position] ^= 0xFF;
+        let broken = temp.path().join("broken.zip");
+        fs::write(&broken, bytes).unwrap();
+        let report = verify(&broken, None, 1 << 24, NameEncoding::Auto).unwrap();
+        assert!(!report.ok);
+        assert!(!report.issues.is_empty());
+        let encrypted = temp.path().join("secret.zip");
+        archive::create_as(
+            std::slice::from_ref(&source),
+            &encrypted,
+            archive::CreateOptions {
+                level: 1,
+                format: "zip",
+                password: Some("right-password"),
+                ..Default::default()
+            },
+            &cancel,
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            verify(&encrypted, None, 1 << 24, NameEncoding::Auto)
+                .err()
+                .unwrap(),
+            PASSWORD_REQUIRED
+        );
+        assert_eq!(
+            verify(&encrypted, Some("wrong"), 1 << 24, NameEncoding::Auto)
+                .err()
+                .unwrap(),
+            PASSWORD_INCORRECT
+        );
+        assert!(
+            verify(
+                &encrypted,
+                Some("right-password"),
+                1 << 24,
+                NameEncoding::Auto
+            )
+            .unwrap()
+            .ok
+        );
+        let tgz = temp.path().join("check.tar.gz");
+        archive::create_as(
+            std::slice::from_ref(&source),
+            &tgz,
+            archive::CreateOptions {
+                level: 1,
+                format: "tar.gz",
+                ..Default::default()
+            },
+            &cancel,
+            &|_| {},
+        )
+        .unwrap();
+        assert!(verify(&tgz, None, 1 << 24, NameEncoding::Auto).unwrap().ok);
+        let mut gz = fs::read(&tgz).unwrap();
+        let last = gz.len() - 8;
+        gz[last] ^= 1;
+        let broken_tgz = temp.path().join("broken.tar.gz");
+        fs::write(&broken_tgz, gz).unwrap();
+        assert!(
+            !verify(&broken_tgz, None, 1 << 24, NameEncoding::Auto)
+                .unwrap()
+                .ok
+        );
+        let sevenz = temp.path().join("check.7z");
+        archive::create_as(
+            &[source],
+            &sevenz,
+            archive::CreateOptions {
+                level: 1,
+                format: "7z",
+                password: Some("right-password"),
+                ..Default::default()
+            },
+            &cancel,
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            verify(&sevenz, Some("wrong"), 1 << 24, NameEncoding::Auto)
+                .err()
+                .unwrap(),
+            PASSWORD_INCORRECT
+        );
+        assert!(
+            verify(&sevenz, Some("right-password"), 1 << 24, NameEncoding::Auto)
+                .unwrap()
+                .ok
+        );
     }
 }

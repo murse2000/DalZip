@@ -209,6 +209,63 @@ fn walk(path: &Path, password: Option<&str>, sink: Option<&mut Sink<'_>>) -> Res
     }
     Ok(entries)
 }
+pub fn verify(path: &Path, password: Option<&str>) -> Result<usize> {
+    let name = wide(path.to_str().ok_or("RAR 경로 인코딩 오류")?);
+    let mut context = Context {
+        sink: None,
+        error: None,
+        password: password.unwrap_or(""),
+    };
+    let mut data: rar::OpenArchiveDataEx = unsafe { std::mem::zeroed() };
+    data.archive_name_w = name.as_ptr();
+    data.open_mode = rar::RAR_OM_EXTRACT;
+    data.callback = Some(callback);
+    data.user_data = &mut context as *mut _ as rar::LPARAM;
+    let raw = unsafe { rar::RAROpenArchiveEx(&raw mut data) };
+    if raw.is_null() {
+        return Err(context
+            .error
+            .unwrap_or_else(|| error(data.open_result as i32, password)));
+    }
+    let handle = Handle(raw);
+    if data.flags & rar::ROADF_VOLUME != 0 {
+        return Err("분할 RAR은 이 버전에서 지원하지 않습니다.".into());
+    }
+    if let Some(password) = password {
+        let value = CString::new(password).map_err(|_| "암호에 NUL 문자를 사용할 수 없습니다.")?;
+        unsafe {
+            rar::RARSetPassword(handle.0, value.as_ptr() as *mut _);
+        }
+    }
+    let mut files = 0usize;
+    loop {
+        let mut header: rar::HeaderDataEx = unsafe { std::mem::zeroed() };
+        let code = unsafe { rar::RARReadHeaderEx(handle.0, &raw mut header) };
+        if code == rar::ERAR_END_ARCHIVE {
+            break;
+        }
+        if code != 0 {
+            return Err(context
+                .error
+                .take()
+                .unwrap_or_else(|| error(code, password)));
+        }
+        let file = entry(&header)?;
+        if !file.directory {
+            files += 1;
+        }
+        let code = unsafe {
+            rar::RARProcessFileW(handle.0, rar::RAR_TEST, ptr::null_mut(), ptr::null_mut())
+        };
+        if let Some(error) = context.error.take() {
+            return Err(error);
+        }
+        if code != 0 {
+            return Err(error(code, password));
+        }
+    }
+    Ok(files)
+}
 pub fn inspect(path: &Path, password: Option<&str>) -> Result<Vec<Entry>> {
     walk(path, password, None)
 }

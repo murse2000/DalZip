@@ -31,6 +31,8 @@ jobs:
       - run: npm run check
       - run: npm test
       - if: runner.os == 'macOS'
+        run: bash scripts/test-macos-native.sh
+      - if: runner.os == 'macOS'
         run: bash scripts/build-macos.sh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}

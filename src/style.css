@@ -31,3 +31,26 @@
 .batch-error b { color: #ffd0d0; font-weight: 500; margin-right: 6px; word-break: break-all; }
 .batch-error em { font-style: normal; color: #e0a0a0; word-break: break-word; }
 .job-heading .failed { color: #f3a7a7; }
+.summary-actions { margin-left: auto; min-width: 0 !important; display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.archive-summary .summary-actions button { margin-left: 0; }
+.verify-result { margin-top: 14px; padding: 15px 18px; border-radius: 13px; display: flex; gap: 12px; align-items: flex-start; font-size: 11px; color: #b8cbe6; }
+.verify-result.ok { border-color: #7fd3b03d; }
+.verify-result.bad { border-color: #f3a7a766; color: #ffd0d0; }
+.verify-result > svg { width: 18px; height: 18px; margin-top: 2px; color: #8fd9ba; }
+.verify-result.bad > svg { color: #f3a7a7; }
+.verify-result strong { display: block; font-size: 12px; font-weight: 500; margin-bottom: 4px; }
+.verify-result small { display: block; color: #8da4c3; font-size: 10px; }
+.verify-result ul { margin: 9px 0 0; padding-left: 18px; line-height: 1.8; }
+.table-toolbar { flex-wrap: wrap; gap: 10px 14px; justify-content: flex-start; }
+.table-toolbar .search { flex: 1 1 200px; }
+.table-toolbar .search input { width: 100%; }
+.table-toolbar .encoding, .table-toolbar .select-all { display: flex; align-items: center; gap: 7px; color: #8da4c3; font-size: 10px; white-space: nowrap; }
+.table-toolbar .encoding select { padding: 7px 9px; font-size: 10px; border-radius: 8px; min-width: 130px; }
+.table-toolbar .select-all input, .row-check { accent-color: #9fc9ff; width: 14px; height: 14px; padding: 0; margin: 0; flex-shrink: 0; }
+.table-toolbar > span { color: #6d85a6; font-size: 10px; white-space: nowrap; }
+#extract-selected { margin-left: auto; padding: 8px 12px; font-size: 10px; }
+.file-row > span:first-child { gap: 8px; }
+.compression-options { flex-wrap: wrap; }
+.compression-options label { flex: 1 1 150px; min-width: 140px; }
+.compression-options label:nth-child(2) { flex: 1 1 150px; }
+.compression-options select { min-width: 0; }

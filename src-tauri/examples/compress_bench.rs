@@ -25,6 +25,8 @@ fn main() {
             password,
             encrypt_header: mode == Some("header"),
             zip_crypto: mode == Some("zipcrypto"),
+            zip_zstd: mode == Some("zstd"),
+            split_size: None,
         },
         &cancel,
         &|_| {},

@@ -169,3 +169,87 @@ Release 빌드(`compress_bench`, 3회 중앙값, Windows 11 x64 Core i9-13900K 3
 - 공개 자산: `DalZip-0.1.3-arm64.dmg`, `DalZip-0.1.3-arm64.app.tar.gz`(+`.sig`), `DalZip-0.1.3-x64-setup.exe`(+`.sig`), `latest.json`, `SHA256SUMS.txt`.
 - 업데이트 피드 확인: https://github.com/murse2000/DalZip/releases/latest/download/latest.json → `version` 0.1.3, `darwin-aarch64`/`windows-x86_64` URL과 minisign 서명(420/416바이트), 릴리스 노트 포함.
 - v0.1.2 앱에서의 실제 자동 업데이트 설치는 로컬에서 재현하지 않았고, 공개 피드·서명 검증, 업데이트 동의 UI 단위 테스트 6개, Windows 설치 파일 업그레이드 테스트로 확인했습니다. 0.1.0 사용자는 v0.1.1 이상을 한 번 직접 설치해야 합니다.
+
+## 2026-12-20 · v0.1.4 후보 추가 검증
+
+v0.1.3 공개 후 추천 항목을 진행한 결과입니다. 아직 버전을 올리거나 새 릴리즈를 만들지 않은 작업 트리 기준입니다.
+
+### 실제 인앱 업데이트 (Windows 11)
+
+- 설치된 v0.1.2 앱(`dalzip.exe` FileVersion 0.1.2, 레지스트리 DisplayVersion 0.1.2)을 WebView2 원격 디버깅으로 실행해 공개 피드를 읽는 실제 UI를 확인했습니다.
+- 시작 직후 `DalZip 0.1.3 새 버전이 있습니다.` 배너가 표시됐고, **업데이트 확인**을 눌러 v0.1.3 릴리스 노트와 동의 대화상자를 확인했습니다.
+- **업데이트 설치**를 누른 뒤 `업데이트 다운로드 16%` → `서명 검증 완료 · 설치 후 다시 시작합니다…` 상태를 거쳐 앱이 종료·재시작됐습니다.
+- 재시작 후 `dalzip.exe` FileVersion/ProductVersion이 0.1.3으로 바뀌었고, `%LOCALAPPDATA%\DalZip\shell\DalZipShell-0.1.3.dll`이 생성·등록됐으며, 최신 버전이므로 업데이트 배너가 숨겨진 것을 확인했습니다.
+- macOS에서의 동일한 로컬 인앱 업데이트 실행은 이 Windows 환경에서 수행할 수 없어 macOS CI 빌드·업데이트 피드·서명 검증으로 대체했습니다.
+
+### 단일 큰 ZIP 해제 실측 (256MiB, 3회 중앙값)
+
+| 도구 | 중앙값 | 비고 |
+| --- | ---: | --- |
+| DalZip | 0.369초 | 실행 0.364/0.372/0.369초 |
+| Bandizip 7.46 Beta CLI | 0.582초 | 알려진 Beta CRC 오류로 종료 코드 2, 출력 SHA-256 일치 |
+| Python `zipfile` | 0.857초 | SHA-256 일치 |
+
+DalZip이 이미 Bandizip보다 1.58배, Python보다 2.32배 빨라 병렬 inflate 구현은 실익이 없다고 판단해 보류했습니다.
+
+### TAR.GZ 2MiB 다중 gzip 멤버 병렬 압축 (3회 중앙값)
+
+| 데이터 | 이전 | 병렬 | 배수 | 크기 이전 → 이후 |
+| --- | ---: | ---: | ---: | --- |
+| 128MiB mixed, 빠르게(1) | 0.552초 | 0.125초 | 4.4배 | 71,563,692 → 71,566,159 |
+| 128MiB mixed, 표준(6) | 0.904초 | 0.148초 | 6.1배 | 67,629,201 → 67,587,811 |
+| 256MiB big, 빠르게(1) | 1.093초 | 0.212초 | 5.2배 | 143,117,571 → 143,122,543 |
+| 256MiB big, 표준(6) | 1.755초 | 0.251초 | 7.0배 | 135,132,036 → 135,111,547 |
+
+- TAR 스트림을 2MiB 단위로 나눠 각각 독립 gzip 멤버로 병렬 압축하고 완료 순서와 무관하게 순서대로 이어 붙입니다. 8MiB 미만이거나 단일 스레드이면 기존 단일 멤버 경로를 유지합니다.
+- 32파일 128MiB mixed 결과를 Bandizip `bz t`/해제, Python `tarfile`, Windows `tar.exe`로 검증해 모두 종료 코드 0 및 상대 경로별 SHA-256 32/32 일치를 확인했습니다.
+
+### ZIP 압축률 백엔드 비교 실험 (2MiB 표본, raw deflate)
+
+기존 zlib-rs를 유지할지 판단하기 위한 독립 실험입니다. 프로덕션 의존성은 바꾸지 않았습니다.
+
+| 표본 | zlib-rs 표준(6) | zlib-rs 최고(9) | libdeflate 12 | Zopfli 5회 |
+| --- | ---: | ---: | ---: | ---: |
+| text 2MiB | 13,297B / 0.0008초 | 6,172B / 0.0019초 | 6,253B / 0.0295초 | 6,201B / 4.0165초 |
+| mixed 2MiB | 2,097,797B / 0.0311초 | 2,097,792B / 0.0310초 | 2,097,327B / 0.0321초 | 2,097,322B / 0.8139초 |
+
+zlib-rs 최고 등급이 text 표본에서 가장 작았고, mixed 표본의 차이는 0.02% 수준이면서 Zopfli는 수십 배 느렸습니다. 새 백엔드·의존성·UI 옵션은 채택하지 않았습니다.
+
+### 보강 테스트·보류 항목
+
+- TAR.GZ 병렬 다중 멤버 왕복 테스트를 추가해 Rust 테스트 32개가 통과했습니다. Vitest 12개, Windows C++ `DalZipShellTest`, `npm run check`도 통과했습니다.
+- macOS `FinderSync.swift`의 이름 계산을 `native/macos/ArchiveName.swift`로 분리하고 `native/macos/tests/archive_name/main.swift` + `scripts/test-macos-native.sh`를 추가했습니다. Windows에는 Swift 도구체인이 없어 로컬 실행하지 못했고 macOS CI 단계에서 실행합니다.
+- Windows 11 주 컨텍스트 메뉴(MSIX): `MakeAppx`로 sparse MSIX 패키징하고 임시 자체 서명 코드 서명 인증서(제목과 매니페스트 Publisher 일치)로 `signtool` 서명까지 성공했습니다. 그러나 서명 인증서를 `CurrentUser\Root`에 신뢰시키는 작업은 관리자/UI 확인이 필요해 `Add-AppxPackage -ExternalLocation`이 `0x800B0109`(신뢰할 수 있는 루트 없음)로 실패했고, 서명 없는 패키지는 `0x80073D2C`(개발자 모드 아님)로 실패했습니다. 공개 배포용 코드 서명 인증서와 관리자 권한이 없어 앱 통합은 보류했으며, 검증하지 않은 등록 코드는 포함하지 않았습니다.
+- 코드 서명·공증 역시 외부 인증서가 없어 보류했습니다.
+
+## 2026-12-20 · 추가 기능 전체 적용 검증(v0.1.4 후보)
+
+v0.1.3 공개 후 제안한 추가 기능 7가지를 작업 트리에 구현해 검증했습니다. 버전 범프·커밋·릴리즈는 아직 하지 않았습니다.
+
+### 구현 내용
+
+- **선택 추출·검색**: 압축 화면에서 이름·경로 검색, 표시 항목 전체 선택, 항목별 체크와 선택 용량 표시를 제공합니다. 선택한 인덱스만 ZIP·7Z·RAR·TAR·스트림 해제에 반영하며, 기존 경로 안전성·해제 한도 검사를 유지합니다. 7Z는 라이브러리 열거 순서가 폴더와 파일에서 달라 이름 기준으로 선택을 매핑합니다.
+- **분할 압축·분할 아카이브 해제**: 모든 생성 형식에서 `분할 크기`를 선택하면 `<이름>.<형식>.001`, `.002`… 연속 볼륨으로 기록합니다. 볼륨은 임시 파일에 합쳐 기존 형식 리더로 검사·해제하며, 중간 볼륨이 없으면 누락 오류로 중단합니다. CLI는 `--split-mb N`을 지원합니다.
+- **추가 생성 포맷·ZIP Zstd**: TAR.ZST·TAR.XZ·TAR.BZ2 생성을 추가하고, ZIP 생성 시 Deflate(기본) 또는 Zstd를 선택할 수 있게 했습니다. ZIP Zstd도 AES-256/ZipCrypto 암호화와 함께 동작합니다.
+- **레거시 ZIP 파일 이름**: UTF-8 플래그가 없는 ZIP의 원시 이름 바이트를 CP949(EUC-KR)와 Shift-JIS로 자동 감지하며, ZIP 화면의 `ZIP 이름` 선택으로 `auto`/`cp949`/`shift_jis`를 직접 지정할 수 있습니다. UTF-8 ZIP 이름은 수동 설정과 무관하게 유지됩니다.
+- **무결성 검사**: 압축을 풀지 않고 ZIP·7Z·RAR·TAR·단일 스트림의 CRC·체크섬·데이터를 검사하고 문제 항목 목록을 반환합니다. 앱의 `무결성 검사` 버튼과 CLI `verify`에서 사용하며, CLI는 문제 발견 시 종료 코드 1을 반환합니다.
+- **CLI·자동화**: `src-tauri/src/bin/dalzip-cli.rs`에 `inspect`, `extract`, `create`, `verify`, `help`, `version`을 구현했습니다. `--json`, 종료 코드(0/1/2), `--password-stdin`, `DALZIP_PASSWORD`, `--encoding`, `--split-mb`, `--zip-zstd` 등을 지원합니다.
+- **속도·남은 시간 표시**: 진행률 패널에 처리 속도와 ETA를 추가하고 `src/format.ts`의 `eta` 함수와 Vitest 테스트를 추가했습니다.
+
+### 자동 테스트
+
+- Rust 라이브러리 테스트 38개, CLI 테스트 1개 통과. 추가 테스트: 선택 추출(ZIP·TAR.GZ·7Z, 잘못된 선택 거부), ZIP Zstd·분할 볼륨 왕복과 누락 볼륨, TAR.ZST/XZ/BZ2 왕복, CP949/Shift-JIS 자동·수동 이름과 UTF-8 유지, 손상 ZIP·TAR.GZ와 암호 오류 무결성 검사.
+- Vitest 13개 통과(ETA 형식 테스트 추가), `npm run build`(TypeScript/Vite), `cargo clippy --all-targets -- -D warnings` 통과.
+- CLI 수동 스모크 테스트 통과: JSON 생성·목록·검증·해제, Zstd ZIP, 1MiB 분할 ZIP과 중간 볼륨 누락 오류, TAR.ZST/XZ/BZ2, `--password-stdin`, 잘못된/누락 암호, 손상 ZIP 검사(종료 코드 1), CP949 레거시 ZIP 자동/수동 이름.
+
+### 외부 호환성
+
+- Bandizip 7.46 Beta CLI `bz t`: `zstd.zip`, `parts.zip.001`, `archive.tar.zst`, `archive.tar.xz`, `archive.tar.bz2`, AES-256+Zstd ZIP 모두 All OK. `parts.zip.001`은 Bandizip으로 실제 해제해 원본 트리 크기·내용을 확인했습니다.
+- RAR 무결성 검사: `tests/fixtures/version.rar`, 암호 걸린 `encrypted.rar`(올바른 암호 정상, 틀린 암호 `PASSWORD_INCORRECT`)를 CLI로 확인했습니다.
+
+### 한계와 남은 확인
+
+- 분할 형식은 `.001`부터 시작하는 순차 볼륨입니다. 표준 `.z01` 스팬 ZIP과 분할 RAR 해제는 지원하지 않습니다. 분할 볼륨 검사·해제는 합친 임시 파일을 사용하므로 원본 크기만큼 임시 디스크 공간이 필요합니다.
+- ZIP Zstd는 Bandizip 7.46 및 최신 일부 도구에서 지원되지만 모든 운영체제 기본 해제 도구와 호환되는 것은 아니므로 기본값은 Deflate로 유지했습니다.
+- 선택 추출·인코딩·무결성·새 생성 옵션의 전체 GUI 수동 시나리오는 Windows 데스크톱 앱에서 추가 확인이 필요합니다. 이번 라운드에서는 TypeScript/Vite 빌드와 Vitest, Tauri 명령·백엔드·CLI 테스트로 검증했습니다.
+- v0.1.3이 최신 공개 릴리스이며, 위 변경은 커밋되지 않은 작업 트리에 있습니다.

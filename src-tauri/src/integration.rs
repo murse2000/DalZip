@@ -8,7 +8,7 @@ pub const EXTENSIONS: &[&str] = &[
 ];
 #[tauri::command]
 pub fn suggest_output(sources: Vec<String>, format: String) -> Result<String, String> {
-    if !["zip", "7z", "tar.gz"].contains(&format.as_str()) {
+    if !["zip", "7z", "tar.gz", "tar.zst", "tar.xz", "tar.bz2"].contains(&format.as_str()) {
         return Err("지원하지 않는 출력 형식입니다.".into());
     }
     let first = PathBuf::from(sources.first().ok_or("선택 항목이 없습니다.")?)

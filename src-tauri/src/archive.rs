@@ -60,6 +60,54 @@ pub struct Outcome {
     pub bytes: u64,
     pub seconds: f64,
     pub files: usize,
+    pub parts: usize,
+}
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyIssue {
+    pub name: String,
+    pub error: String,
+}
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyReport {
+    pub path: String,
+    pub format: String,
+    pub checked_files: usize,
+    pub checked_bytes: u64,
+    pub ok: bool,
+    pub issues: Vec<VerifyIssue>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NameEncoding {
+    #[default]
+    Auto,
+    Cp949,
+    ShiftJis,
+}
+impl NameEncoding {
+    pub fn parse(value: Option<&str>) -> Result<Self> {
+        match value.unwrap_or("auto").trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "cp949" | "euc-kr" | "euckr" | "ms949" => Ok(Self::Cp949),
+            "shift_jis" | "shift-jis" | "sjis" | "cp932" => Ok(Self::ShiftJis),
+            other => Err(format!(
+                "지원하지 않는 ZIP 이름 인코딩입니다: {other} (auto, cp949, shift_jis)"
+            )),
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cp949 => "cp949",
+            Self::ShiftJis => "shift_jis",
+        }
+    }
+}
+#[derive(Clone, Copy, Default)]
+pub struct ExtractOptions<'a> {
+    pub encoding: NameEncoding,
+    pub selected: Option<&'a HashSet<usize>>,
 }
 pub(crate) const PASSWORD_REQUIRED: &str = "PASSWORD_REQUIRED";
 pub(crate) const PASSWORD_INCORRECT: &str = "PASSWORD_INCORRECT";
@@ -70,6 +118,8 @@ pub struct CreateOptions<'a> {
     pub password: Option<&'a str>,
     pub encrypt_header: bool,
     pub zip_crypto: bool,
+    pub zip_zstd: bool,
+    pub split_size: Option<u64>,
 }
 impl Default for CreateOptions<'_> {
     fn default() -> Self {
@@ -79,6 +129,8 @@ impl Default for CreateOptions<'_> {
             password: None,
             encrypt_header: false,
             zip_crypto: false,
+            zip_zstd: false,
+            split_size: None,
         }
     }
 }
@@ -466,21 +518,109 @@ pub(crate) fn publish(
         }
     }
 }
+fn decode_legacy(raw: &[u8], encoding: &'static encoding_rs::Encoding) -> String {
+    encoding.decode_without_bom_handling(raw).0.into_owned()
+}
+fn decode_legacy_strict(raw: &[u8], encoding: &'static encoding_rs::Encoding) -> Option<String> {
+    encoding
+        .decode_without_bom_handling_and_without_replacement(raw)
+        .map(|value| value.into_owned())
+}
+fn script_score(text: &str, encoding: NameEncoding) -> i64 {
+    text.chars()
+        .map(|c| {
+            let hangul = matches!(c, '\u{AC00}'..='\u{D7A3}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}');
+            let hiragana = matches!(c, '\u{3040}'..='\u{309F}');
+            let katakana = matches!(c, '\u{30A0}'..='\u{30FF}');
+            let halfwidth = matches!(c, '\u{FF61}'..='\u{FF9F}');
+            let cjk = matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}');
+            match encoding {
+                NameEncoding::Cp949 => {
+                    if hangul { 4 } else if hiragana || katakana { -2 } else if halfwidth { -1 } else if cjk { 1 } else { 0 }
+                }
+                NameEncoding::ShiftJis => {
+                    if hiragana || katakana { 4 } else if halfwidth || cjk { 1 } else if hangul { -2 } else { 0 }
+                }
+                NameEncoding::Auto => 0,
+            }
+        })
+        .sum()
+}
+#[derive(Clone, Copy)]
+struct ZipNameContext {
+    requested: NameEncoding,
+    auto: NameEncoding,
+}
+impl ZipNameContext {
+    fn detect(
+        zip: &mut ZipArchive<crate::zip_reader::ZipReader>,
+        requested: NameEncoding,
+    ) -> Result<Self> {
+        let mut cp_score = 0i64;
+        let mut sj_score = 0i64;
+        for index in 0..zip.len() {
+            let file = zip.by_index_raw(index).map_err(err)?;
+            let raw = file.name_raw();
+            if raw.is_ascii() || file.name() == String::from_utf8_lossy(raw) {
+                continue;
+            }
+            if std::str::from_utf8(raw).is_ok() {
+                continue;
+            }
+            if let Some(text) = decode_legacy_strict(raw, encoding_rs::EUC_KR) {
+                cp_score += script_score(&text, NameEncoding::Cp949);
+            }
+            if let Some(text) = decode_legacy_strict(raw, encoding_rs::SHIFT_JIS) {
+                sj_score += script_score(&text, NameEncoding::ShiftJis);
+            }
+        }
+        let auto = if sj_score > cp_score {
+            NameEncoding::ShiftJis
+        } else {
+            NameEncoding::Cp949
+        };
+        Ok(Self { requested, auto })
+    }
+    fn decode(&self, raw: &[u8], decoded: &str) -> String {
+        if raw.is_ascii() || decoded == String::from_utf8_lossy(raw) {
+            return decoded.to_owned();
+        }
+        match self.requested {
+            NameEncoding::Cp949 => decode_legacy(raw, encoding_rs::EUC_KR),
+            NameEncoding::ShiftJis => decode_legacy(raw, encoding_rs::SHIFT_JIS),
+            NameEncoding::Auto => {
+                if let Ok(text) = std::str::from_utf8(raw) {
+                    return text.to_owned();
+                }
+                match self.auto {
+                    NameEncoding::Cp949 => decode_legacy(raw, encoding_rs::EUC_KR),
+                    NameEncoding::ShiftJis => decode_legacy(raw, encoding_rs::SHIFT_JIS),
+                    NameEncoding::Auto => decoded.to_owned(),
+                }
+            }
+        }
+    }
+}
 pub fn inspect(path: &Path) -> Result<Info> {
+    inspect_with_encoding(path, NameEncoding::Auto)
+}
+pub fn inspect_with_encoding(path: &Path, encoding: NameEncoding) -> Result<Info> {
     let mut zip = open(path)?;
     if zip.len() > MAX_ENTRIES {
         return Err("ZIP 항목 수가 안전 한도(100,000개)를 초과했습니다.".into());
     }
+    let names = ZipNameContext::detect(&mut zip, encoding)?;
     let mut entries = Vec::with_capacity(zip.len());
     let mut total = 0u64;
     for i in 0..zip.len() {
         let file = zip.by_index_raw(i).map_err(err)?;
+        let name = names.decode(file.name_raw(), file.name());
         total = total.checked_add(file.size()).ok_or("전체 크기 오버플로")?;
         entries.push(Entry {
-            name: file.name().into(),
+            directory: name.ends_with('/') || file.is_dir(),
+            name,
             size: file.size(),
             compressed: file.compressed_size(),
-            directory: file.is_dir(),
             encrypted: file.encrypted(),
         });
     }
@@ -494,6 +634,12 @@ pub fn inspect(path: &Path) -> Result<Info> {
     })
 }
 
+struct ZipExtractEntry {
+    index: usize,
+    relative: PathBuf,
+    directory: bool,
+    size: u64,
+}
 pub fn extract(
     path: &Path,
     destination: &Path,
@@ -503,28 +649,58 @@ pub fn extract(
     emit: &(dyn Fn(Progress) + Sync),
     placement: Placement,
 ) -> Result<Outcome> {
+    extract_with_options(
+        path,
+        destination,
+        password,
+        limit,
+        cancel,
+        emit,
+        placement,
+        ExtractOptions::default(),
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub fn extract_with_options(
+    path: &Path,
+    destination: &Path,
+    password: Option<&str>,
+    limit: u64,
+    cancel: &AtomicBool,
+    emit: &(dyn Fn(Progress) + Sync),
+    placement: Placement,
+    options: ExtractOptions<'_>,
+) -> Result<Outcome> {
     let started = Instant::now();
     let password = password.filter(|value| !value.is_empty());
     let mut zip = open(path)?;
     if zip.len() > MAX_ENTRIES {
         return Err("ZIP 항목 수가 안전 한도를 초과했습니다.".into());
     }
-    let mut entries = Vec::with_capacity(zip.len());
-    let mut sizes = Vec::with_capacity(zip.len());
+    let names = ZipNameContext::detect(&mut zip, options.encoding)?;
+    if let Some(selected) = options.selected {
+        if selected.is_empty() || selected.iter().any(|index| *index >= zip.len()) {
+            return Err("선택한 항목이 올바르지 않습니다.".into());
+        }
+    }
+    let mut entries: Vec<ZipExtractEntry> = Vec::with_capacity(zip.len());
     let mut total = 0u64;
     let mut encrypted = false;
     for i in 0..zip.len() {
         if cancel.load(Ordering::Relaxed) {
             return Err("작업을 취소했습니다.".into());
         }
+        if let Some(selected) = options.selected {
+            if !selected.contains(&i) {
+                continue;
+            }
+        }
         let file = zip.by_index_raw(i).map_err(err)?;
+        let name = names.decode(file.name_raw(), file.name());
         encrypted |= file.encrypted();
         let mode = file.unix_mode().unwrap_or(0) & 0o170000;
         if file.is_symlink() || ![0, 0o100000, 0o040000].contains(&mode) {
-            return Err(format!(
-                "링크/특수 파일은 해제하지 않습니다: {}",
-                file.name()
-            ));
+            return Err(format!("링크/특수 파일은 해제하지 않습니다: {name}"));
         }
         total = total.checked_add(file.size()).ok_or("전체 크기 오버플로")?;
         if total > limit {
@@ -532,13 +708,24 @@ pub fn extract(
                 "예상 해제 크기가 설정된 한도를 초과합니다. 설정에서 한도를 확인하세요.".into(),
             );
         }
-        entries.push((safe_name(file.name())?, file.is_dir()));
-        sizes.push(file.size());
+        entries.push(ZipExtractEntry {
+            index: i,
+            relative: safe_name(&name)?,
+            directory: name.ends_with('/') || file.is_dir(),
+            size: file.size(),
+        });
+    }
+    if options.selected.is_some() && entries.is_empty() {
+        return Err("선택한 항목이 없습니다.".into());
     }
     if encrypted && password.is_none() {
         return Err(PASSWORD_REQUIRED.into());
     }
-    validate_paths(&entries)?;
+    let paths: Vec<(PathBuf, bool)> = entries
+        .iter()
+        .map(|entry| (entry.relative.clone(), entry.directory))
+        .collect();
+    validate_paths(&paths)?;
     let parent = destination.canonicalize().map_err(err)?;
     let stem = archive_stem(path);
     let prefix = format!(
@@ -555,9 +742,9 @@ pub fn extract(
         .map_err(err)?;
     let directories: HashSet<PathBuf> = entries
         .iter()
-        .map(|(relative, directory)| {
-            let out = staging.path().join(relative);
-            if *directory {
+        .map(|entry| {
+            let out = staging.path().join(&entry.relative);
+            if entry.directory {
                 out
             } else {
                 out.parent().unwrap().to_owned()
@@ -571,19 +758,20 @@ pub fn extract(
     ensure_rayon_pool();
     // 큰 파일을 먼저 시작해야 남은 파일이 다른 스레드에서 동시에 처리됩니다.
     let mut order: Vec<usize> = (0..entries.len()).collect();
-    order.sort_by_key(|&index| std::cmp::Reverse(sizes[index]));
+    order.sort_by_key(|&index| std::cmp::Reverse(entries[index].size));
     order.par_iter().try_for_each_init(
         || (zip.clone(), vec![0u8; BUFFER]),
         |(reader, buffer), &i| -> Result<()> {
-            let (relative, dir) = &entries[i];
+            let entry = &entries[i];
+            let relative = &entry.relative;
             task.check()?;
-            if *dir {
+            if entry.directory {
                 return Ok(());
             }
             let mut input = if let Some(pw) = password {
-                reader.by_index_decrypt(i, pw.as_bytes())
+                reader.by_index_decrypt(entry.index, pw.as_bytes())
             } else {
-                reader.by_index(i)
+                reader.by_index(entry.index)
             }
             .map_err(|error| zip_entry_error(relative, error))?;
             let out = create_output_file(&staging.path().join(relative)).map_err(err)?;
@@ -599,13 +787,13 @@ pub fn extract(
                     break;
                 }
                 written += count as u64;
-                if written > sizes[i] {
+                if written > entry.size {
                     return Err("실제 해제 크기가 ZIP 메타데이터를 초과했습니다.".into());
                 }
                 out.write_all(&buffer[..count]).map_err(err)?;
                 task.advance(count as u64, &label);
             }
-            if written != sizes[i] {
+            if written != entry.size {
                 return Err(format!(
                     "파일 크기가 일치하지 않습니다: {}",
                     relative.display()
@@ -622,10 +810,110 @@ pub fn extract(
         path: result.to_string_lossy().into(),
         bytes: total,
         seconds: started.elapsed().as_secs_f64(),
-        files: entries.iter().filter(|(_, dir)| !dir).count(),
+        files: entries.iter().filter(|entry| !entry.directory).count(),
+        parts: 1,
     })
 }
 
+pub(crate) fn verify_zip(
+    path: &Path,
+    password: Option<&str>,
+    limit: u64,
+    encoding: NameEncoding,
+) -> Result<(usize, u64, Vec<VerifyIssue>)> {
+    let mut zip = open(path)?;
+    if zip.len() > MAX_ENTRIES {
+        return Err("ZIP 항목 수가 안전 한도(100,000개)를 초과했습니다.".into());
+    }
+    let names = ZipNameContext::detect(&mut zip, encoding)?;
+    let mut metadata = Vec::with_capacity(zip.len());
+    let mut encrypted = false;
+    for index in 0..zip.len() {
+        let file = zip.by_index_raw(index).map_err(err)?;
+        let name = names.decode(file.name_raw(), file.name());
+        let directory = name.ends_with('/') || file.is_dir();
+        let mode = file.unix_mode().unwrap_or(0) & 0o170000;
+        if !directory && (file.is_symlink() || ![0, 0o100000, 0o040000].contains(&mode)) {
+            return Err(format!("링크/특수 파일은 검사하지 않습니다: {name}"));
+        }
+        encrypted |= file.encrypted();
+        metadata.push((name, directory, file.size()));
+    }
+    if encrypted && password.is_none() {
+        return Err(PASSWORD_REQUIRED.into());
+    }
+    let mut issues = Vec::new();
+    let mut checked_files = 0usize;
+    let mut checked_bytes = 0u64;
+    let mut buffer = vec![0u8; BUFFER];
+    for (index, (name, directory, size)) in metadata.iter().enumerate() {
+        if *directory {
+            continue;
+        }
+        checked_files += 1;
+        let mut input = match if let Some(value) = password {
+            zip.by_index_decrypt(index, value.as_bytes())
+        } else {
+            zip.by_index(index)
+        } {
+            Ok(input) => input,
+            Err(error) => {
+                let message = zip_verify_error(error);
+                if message == PASSWORD_INCORRECT {
+                    return Err(message);
+                }
+                issues.push(VerifyIssue {
+                    name: name.clone(),
+                    error: message,
+                });
+                continue;
+            }
+        };
+        let mut written = 0u64;
+        let mut failure = None;
+        loop {
+            match input.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    written = written.saturating_add(count as u64);
+                    checked_bytes = checked_bytes.saturating_add(count as u64);
+                    if checked_bytes > limit || written > *size {
+                        return Err("검사 중 해제 크기가 설정된 한도를 초과했습니다.".into());
+                    }
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    if message.contains("authentication code")
+                        || message.contains("Invalid password")
+                        || message.contains("provided password is incorrect")
+                    {
+                        return Err(PASSWORD_INCORRECT.into());
+                    }
+                    failure = Some(message);
+                    break;
+                }
+            }
+        }
+        if let Some(error) = failure {
+            issues.push(VerifyIssue {
+                name: name.clone(),
+                error,
+            });
+        } else if written != *size {
+            issues.push(VerifyIssue {
+                name: name.clone(),
+                error: "파일 크기가 ZIP 메타데이터와 일치하지 않습니다.".into(),
+            });
+        }
+    }
+    Ok((checked_files, checked_bytes, issues))
+}
+fn zip_verify_error(error: zip::result::ZipError) -> String {
+    match error {
+        zip::result::ZipError::InvalidPassword => PASSWORD_INCORRECT.into(),
+        other => other.to_string(),
+    }
+}
 fn create_output_file(path: &Path) -> std::io::Result<File> {
     let mut options = File::options();
     options.write(true).create_new(true);
@@ -685,6 +973,8 @@ pub fn create_as(
     let password = options.password.filter(|value| !value.is_empty());
     let zip_crypto = options.zip_crypto && password.is_some() && format == "zip";
     let encrypt_header = options.encrypt_header && password.is_some() && format == "7z";
+    let zip_zstd = options.zip_zstd && format == "zip";
+    let split_size = options.split_size;
     if !output
         .to_string_lossy()
         .to_lowercase()
@@ -694,7 +984,7 @@ pub fn create_as(
             "저장 파일 이름은 .{format} 확장자로 끝나야 합니다."
         ));
     }
-    if !["zip", "7z", "tar.gz"].contains(&format) {
+    if !["zip", "7z", "tar.gz", "tar.zst", "tar.xz", "tar.bz2"].contains(&format) {
         return Err("지원하지 않는 출력 형식입니다.".into());
     }
     if password.is_some() && format != "zip" && format != "7z" {
@@ -706,6 +996,12 @@ pub fn create_as(
     if ![0, 1, 6, 9].contains(&level) {
         return Err("지원하지 않는 압축 수준입니다.".into());
     }
+    if split_size.is_some_and(|size| size < crate::split::MIN_SPLIT_SIZE) {
+        return Err(format!(
+            "분할 크기는 최소 {} KiB 이상이어야 합니다.",
+            crate::split::MIN_SPLIT_SIZE / 1024
+        ));
+    }
     let parent = output
         .parent()
         .ok_or("출력 폴더가 없습니다.")?
@@ -714,6 +1010,9 @@ pub fn create_as(
     let output = parent.join(output.file_name().ok_or("출력 파일 이름이 없습니다.")?);
     if output.exists() {
         return Err("같은 이름의 파일이 있습니다. 다른 이름을 선택하세요.".into());
+    }
+    if split_size.is_some() && crate::split::part_path(&output, 1).exists() {
+        return Err("같은 이름의 분할 파일이 이미 있습니다. 다른 이름을 선택하세요.".into());
     }
     let mut items: Vec<Item> = Vec::new();
     let mut paths = Vec::new();
@@ -783,10 +1082,12 @@ pub fn create_as(
             password,
             encrypt_header,
         )?;
-    } else if parallel_single_file(&items, level, zip_crypto).is_some() {
+    } else if parallel_single_file(&items, level, zip_crypto, zip_zstd).is_some() {
         write_zip_single_parallel(&items, &mut tmp, level, &task, false, password)?;
     } else if compression_workers(&items, level, password, zip_crypto) > 1 {
-        write_zip_parallel(&items, &parent, &mut tmp, level, password, &task, cancel)?;
+        write_zip_parallel(
+            &items, &parent, &mut tmp, level, password, zip_zstd, &task, cancel,
+        )?;
     } else {
         let mut writer = ZipWriter::new(BufWriter::with_capacity(BUFFER, tmp.as_file_mut()));
         let mut buffer = vec![0u8; BUFFER];
@@ -795,14 +1096,17 @@ pub fn create_as(
             verify_source(item)?;
             if item.directory {
                 writer
-                    .add_directory(&item.name, zip_options(None, level, password, zip_crypto))
+                    .add_directory(
+                        &item.name,
+                        zip_options(None, level, password, zip_crypto, zip_zstd),
+                    )
                     .map_err(err)?;
                 continue;
             }
             writer
                 .start_file(
                     item.name.as_str(),
-                    zip_options(Some(&item.path), level, password, zip_crypto)
+                    zip_options(Some(&item.path), level, password, zip_crypto, zip_zstd)
                         .large_file(item.size >= u32::MAX as u64),
                 )
                 .map_err(err)?;
@@ -830,13 +1134,25 @@ pub fn create_as(
     }
     task.check()?;
     tmp.as_file().sync_all().map_err(err)?;
-    tmp.persist_noclobber(&output).map_err(err)?;
+    let (path, parts) = if let Some(split_size) = split_size {
+        let paths = crate::split::split_file(tmp.as_file_mut(), &output, split_size, cancel)?;
+        let first = paths
+            .first()
+            .ok_or("분할 파일을 만들지 못했습니다.")?
+            .to_string_lossy()
+            .into_owned();
+        (first, paths.len())
+    } else {
+        tmp.persist_noclobber(&output).map_err(err)?;
+        (output.to_string_lossy().into_owned(), 1)
+    };
     Ok(Outcome {
         warning: None,
-        path: output.to_string_lossy().into(),
+        path,
         bytes: total,
         seconds: started.elapsed().as_secs_f64(),
         files: items.iter().filter(|item| !item.directory).count(),
+        parts,
     })
 }
 
@@ -1580,5 +1896,284 @@ mod tests {
             (PathBuf::from("e\u{301}.txt"), false)
         ])
         .is_err());
+    }
+
+    fn legacy_zip(path: &Path, raw_name: &[u8], data: &[u8]) {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(data);
+        let crc = hasher.finalize();
+        let size = data.len() as u32;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        bytes.extend_from_slice(&20u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&size.to_le_bytes());
+        bytes.extend_from_slice(&size.to_le_bytes());
+        bytes.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(raw_name);
+        bytes.extend_from_slice(data);
+        let central_offset = bytes.len() as u32;
+        let mut central = Vec::new();
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(raw_name);
+        let central_size = central.len() as u32;
+        bytes.extend_from_slice(&central);
+        bytes.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&central_size.to_le_bytes());
+        bytes.extend_from_slice(&central_offset.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        fs::write(path, bytes).unwrap();
+    }
+    #[test]
+    fn legacy_zip_names_auto_manual_and_utf8_preserved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let korean = tmp.path().join("legacy-kr.zip");
+        legacy_zip(
+            &korean,
+            &[0xC7, 0xD1, 0xB1, 0xDB, 0x2E, 0x74, 0x78, 0x74],
+            b"korean",
+        );
+        let info = inspect_with_encoding(&korean, NameEncoding::Auto).unwrap();
+        assert_eq!(info.entries[0].name, "한글.txt");
+        let manual = inspect_with_encoding(&korean, NameEncoding::Cp949).unwrap();
+        assert_eq!(manual.entries[0].name, "한글.txt");
+        let out = extract_with_options(
+            &korean,
+            tmp.path(),
+            None,
+            1 << 20,
+            &cancel,
+            &|_| {},
+            Placement::Separate,
+            ExtractOptions {
+                encoding: NameEncoding::Cp949,
+                selected: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(Path::new(&out.path).join("한글.txt")).unwrap(),
+            b"korean"
+        );
+        let japanese = tmp.path().join("legacy-jp.zip");
+        legacy_zip(
+            &japanese,
+            &[0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA, 0x2E, 0x74, 0x78, 0x74],
+            b"japanese",
+        );
+        let info = inspect_with_encoding(&japanese, NameEncoding::Auto).unwrap();
+        assert_eq!(info.entries[0].name, "日本語.txt");
+        assert_ne!(
+            inspect_with_encoding(&japanese, NameEncoding::Cp949)
+                .unwrap()
+                .entries[0]
+                .name,
+            "日本語.txt"
+        );
+        let source = tmp.path().join("한글.txt");
+        fs::write(&source, b"utf8").unwrap();
+        let utf = tmp.path().join("utf8.zip");
+        create(&[source], &utf, 1, &cancel, &|_| {}).unwrap();
+        let info = inspect_with_encoding(&utf, NameEncoding::Cp949).unwrap();
+        assert_eq!(info.entries.last().unwrap().name, "한글.txt");
+    }
+    #[test]
+    fn selected_extraction_extracts_only_checked_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("select");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("a.txt"), b"alpha").unwrap();
+        fs::write(source.join("b.txt"), b"beta-data").unwrap();
+        let zip = tmp.path().join("select.zip");
+        let cancel = AtomicBool::new(false);
+        create(&[source], &zip, 1, &cancel, &|_| {}).unwrap();
+        let info = inspect(&zip).unwrap();
+        let index = info
+            .entries
+            .iter()
+            .position(|entry| entry.name == "select/b.txt")
+            .unwrap();
+        let selected: HashSet<usize> = [index].into_iter().collect();
+        let out = extract_with_options(
+            &zip,
+            tmp.path(),
+            None,
+            1 << 20,
+            &cancel,
+            &|_| {},
+            Placement::Separate,
+            ExtractOptions {
+                encoding: NameEncoding::Auto,
+                selected: Some(&selected),
+            },
+        )
+        .unwrap();
+        let root = Path::new(&out.path);
+        assert_eq!(out.files, 1);
+        assert_eq!(out.bytes, 9);
+        assert!(root.join("select/b.txt").is_file());
+        assert!(!root.join("select/a.txt").exists());
+        let empty: HashSet<usize> = HashSet::new();
+        assert!(extract_with_options(
+            &zip,
+            tmp.path(),
+            None,
+            1 << 20,
+            &cancel,
+            &|_| {},
+            Placement::Separate,
+            ExtractOptions {
+                encoding: NameEncoding::Auto,
+                selected: Some(&empty),
+            },
+        )
+        .is_err());
+        let invalid: HashSet<usize> = [999].into_iter().collect();
+        assert!(extract_with_options(
+            &zip,
+            tmp.path(),
+            None,
+            1 << 20,
+            &cancel,
+            &|_| {},
+            Placement::Separate,
+            ExtractOptions {
+                encoding: NameEncoding::Auto,
+                selected: Some(&invalid),
+            },
+        )
+        .is_err());
+    }
+    #[test]
+    fn zip_zstd_and_split_volumes_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("zstd");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("a.txt"), "zstd 압축 데이터 ".repeat(2000)).unwrap();
+        fs::write(source.join("b.txt"), "second zstd 데이터 ".repeat(2000)).unwrap();
+        let zip = tmp.path().join("zstd.zip");
+        let cancel = AtomicBool::new(false);
+        create_as(
+            &[source],
+            &zip,
+            CreateOptions {
+                level: 1,
+                format: "zip",
+                zip_zstd: true,
+                ..Default::default()
+            },
+            &cancel,
+            &|_| {},
+        )
+        .unwrap();
+        let mut archive = open(&zip).unwrap();
+        assert_eq!(
+            archive.by_name("zstd/a.txt").unwrap().compression(),
+            zip::CompressionMethod::Zstd
+        );
+        assert_eq!(
+            archive.by_name("zstd/b.txt").unwrap().compression(),
+            zip::CompressionMethod::Zstd
+        );
+        let out = extract(
+            &zip,
+            tmp.path(),
+            None,
+            1 << 24,
+            &cancel,
+            &|_| {},
+            Placement::Separate,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(Path::new(&out.path).join("zstd/a.txt")).unwrap(),
+            "zstd 압축 데이터 ".repeat(2000).as_bytes()
+        );
+        let split_source = tmp.path().join("split.bin");
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let split_data: Vec<u8> = (0..400_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        fs::write(&split_source, &split_data).unwrap();
+        let split_base = tmp.path().join("split.zip");
+        let outcome = create_as(
+            &[split_source],
+            &split_base,
+            CreateOptions {
+                level: 1,
+                format: "zip",
+                split_size: Some(64 * 1024),
+                ..Default::default()
+            },
+            &cancel,
+            &|_| {},
+        )
+        .unwrap();
+        assert!(outcome.parts >= 3);
+        assert!(outcome.path.ends_with(".001"));
+        assert!(!split_base.exists());
+        assert!(crate::split::part_path(&split_base, 3).exists());
+        let total_parts_size: u64 = (1..=outcome.parts)
+            .map(|index| {
+                fs::metadata(crate::split::part_path(&split_base, index as u32))
+                    .unwrap()
+                    .len()
+            })
+            .sum();
+        let info = crate::formats::inspect(Path::new(&outcome.path), None, 1 << 24).unwrap();
+        assert_eq!(info.entries.len(), 1);
+        assert_eq!(info.archive_size, total_parts_size);
+        let out = crate::formats::extract(
+            Path::new(&outcome.path),
+            tmp.path(),
+            None,
+            1 << 24,
+            &cancel,
+            &|_| {},
+            Placement::Separate,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(Path::new(&out.path).join("split.bin")).unwrap(),
+            split_data
+        );
+        fs::remove_file(crate::split::part_path(&split_base, 2)).unwrap();
+        assert!(
+            crate::formats::inspect(Path::new(&outcome.path), None, 1 << 24)
+                .err()
+                .unwrap()
+                .contains("누락")
+        );
     }
 }

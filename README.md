@@ -28,28 +28,33 @@ Apple Silicon과 Windows x64용 로컬 압축 앱입니다. MultiXterm의 달베
 
 | 형식 | 목록 / 해제 | 생성 |
 | --- | --- | --- |
-| ZIP / ZIP64 | 지원, ZipCrypto·AES 암호화 해제 | 지원, 저장/빠름/표준/최대, AES-256·ZipCrypto 암호화 |
+| ZIP / ZIP64 | 지원, ZipCrypto·AES 암호화 해제 | 지원, 저장/빠름/표준/최대, Deflate·Zstd, AES-256·ZipCrypto 암호화 |
 | ZIPX | 지원하는 ZIP 코덱 범위 내에서 지원 | — |
 | 7Z | 지원, 암호화 헤더 및 AES 해제 | 지원, AES-256 암호화(파일 이름 암호화 옵션) |
 | RAR | RAR4/5 해제, 암호화 해제 | — |
 | TAR / TAR.GZ / TGZ | 지원 | TAR.GZ |
-| TAR.BZ2 / TBZ2 / TAR.XZ / TXZ / TAR.ZST | 지원 | — |
+| TAR.BZ2 / TBZ2 / TAR.XZ / TXZ / TAR.ZST | 지원 | TAR.BZ2, TAR.XZ, TAR.ZST |
 | GZ / BZ2 / XZ / ZST 단일 스트림 | 지원, 실제 크기는 해제 중 계산 | — |
+| 분할 볼륨(`.zip.001`, `.7z.001`, `.tar.zst.001` 등) | 첫 번째 `.001` 볼륨을 선택해 해제 | 64 MiB·256 MiB·1 GiB 또는 CLI의 MiB 단위 분할 |
 
-ZIP 엔진의 코덱: Stored, Deflate, Deflate64, BZip2, Zstd, LZMA, XZ. ZIPX의 JPEG/MP3 등 모든 전용 코덱을 지원하는 것은 아닙니다. 분할 ZIP·분할 RAR, RAR 생성, TAR.GZ 암호 설정, 손상 복구, 압축 파일 내부 항목 수정은 제공하지 않습니다. TAR의 심볼릭 링크·하드 링크·특수 파일은 해제하지 않습니다. 이 버전은 권한·ACL·확장 속성·타임스탬프 전체 보존을 보장하지 않습니다.
+ZIP 엔진의 코덱: Stored, Deflate, Deflate64, BZip2, Zstd, LZMA, XZ. ZIPX의 JPEG/MP3 등 모든 전용 코덱을 지원하는 것은 아닙니다. 분할 아카이브는 `.001` 방식의 순차 볼륨으로 생성·해제하며, 표준 `.z01` 스팬 ZIP과 분할 RAR, RAR 생성, TAR 형식 암호 설정, 손상 복구, 압축 파일 내부 항목 수정은 제공하지 않습니다. TAR의 심볼릭 링크·하드 링크·특수 파일은 해제하지 않습니다. 이 버전은 권한·ACL·확장 속성·타임스탬프 전체 보존을 보장하지 않습니다.
 
 ## 작업 옵션
 
+- **압축 파일 탐색과 선택 해제**: 목록에서 이름·경로를 검색하고 체크한 파일만 해제할 수 있습니다. 표시 항목 전체 선택과 선택 용량 표시를 제공하며, 기존 안전 경로·한도 검사를 그대로 적용합니다.
+- **무결성 검사**: 압축을 풀지 않고 ZIP·7Z·RAR·TAR·스트림의 체크섬과 데이터를 검사해 손상 항목을 보여줍니다.
+- **레거시 ZIP 파일 이름**: UTF-8 플래그가 없는 ZIP은 CP949(한국어)와 Shift-JIS(일본어)를 자동 감지하며, ZIP 화면에서 직접 지정할 수도 있습니다.
+- **추가 압축 옵션**: ZIP은 Deflate 외에 Zstd 압축을 선택할 수 있고, TAR.GZ 외에 TAR.ZST·TAR.XZ·TAR.BZ2를 만들 수 있습니다. 분할 크기를 선택하면 `.001`, `.002`… 볼륨으로 저장합니다.
 - **압축 해제 후 결과 폴더 열기**: 기본 켜짐. 끄면 압축을 푼 결과를 DalZip 화면에만 표시합니다. 설정에서 변경하면 다음 작업부터 적용합니다.
 - **압축 완료·내용 검증 후 원본을 휴지통으로 이동**: 기본 꺼짐. 설정과 압축 화면에서 변경할 수 있습니다. 영구 삭제하지 않습니다. macOS에서는 파일 관리 API를 사용하며, 일부 OS 버전에서 휴지통의 ‘되돌려 놓기’ 메뉴가 없으면 파일을 직접 꺼내 복원할 수 있습니다.
 - 원본 정리를 켜면 생성된 압축 파일을 임시 위치에 다시 해제하고, 파일 경로·크기 및 BLAKE3 내용 해시를 현재 원본과 비교합니다. 일치할 때만 휴지통으로 이동합니다. 이 과정은 추가 시간과 임시 디스크 공간을 사용합니다. 검증 실패 시 생성된 압축 파일과 원본을 보존합니다. 휴지통 이동 중 일부 항목에서 오류가 나면 결과 압축 파일을 유지하고 남아 있는 원본을 확인하도록 안내합니다.
 - 비밀번호는 파일이나 설정에 저장하지 않습니다. 암호화된 목록을 연 경우 현재 열린 파일의 해제에 필요한 동안만 앱 메모리에 유지됩니다.
-- **암호 설정 압축**: 앱의 **새로 압축하기** 화면에서만 ZIP과 7Z에 암호를 설정할 수 있습니다. ZIP은 AES-256(기본) 또는 ZipCrypto(구형 호환)를 고르며, 7Z는 내용만(기본) 또는 파일 이름까지 암호화할 수 있습니다. 설정한 암호는 압축이 끝나면 앱 메모리에서 지웁니다. TAR.GZ와 탐색기·Finder 우클릭 압축은 암호 설정을 지원하지 않습니다.
+- **암호 설정 압축**: 앱의 **새로 압축하기** 화면에서만 ZIP과 7Z에 암호를 설정할 수 있습니다. ZIP은 AES-256(기본) 또는 ZipCrypto(구형 호환)를 고르며, 7Z는 내용만(기본) 또는 파일 이름까지 암호화할 수 있습니다. 설정한 암호는 압축이 끝나면 앱 메모리에서 지웁니다. TAR 형식과 탐색기·Finder 우클릭 압축은 암호 설정을 지원하지 않습니다.
 - 암호화된 압축 파일은 우클릭 압축 풀기, 압축 파일 열기, 모두 압축 해제 모두에서 필요할 때 비밀번호를 입력받아 해제합니다. 암호가 틀리면 다시 입력받으며 해제하지 않습니다.
 
 ## 성능과 안전
 
-ZIP 중앙 디렉터리와 열린 파일 핸들을 공유하고, 스레드마다 독립적인 파일 위치와 256 KiB 읽기 버퍼를 사용합니다. 최대 16개 스레드가 큰 파일부터 병렬로 해제합니다. ZIP 압축은 여러 파일이면 파일 단위로, 8 MiB 이상의 단일 파일이면 1 MiB 청크 단위로 최대 16개 스레드에서 병렬 실행하고, 읽기 스레드가 다음 배치를 미리 읽는 동안 완성된 압축 스트림을 ZIP64를 포함한 최종 파일에 바로 기록합니다. AES-256으로 암호화하는 단일 파일도 병렬 압축 후 청크별 AES-CTR 암호화와 HMAC-SHA1 인증 코드를 적용합니다. JPEG·PNG·MP4 등 이미 압축된 형식은 다시 deflate하지 않고 저장합니다. 7Z는 파일별 독립 블록을 병렬 압축하고, 파일 수가 적으면 남는 CPU 스레드를 파일별 LZMA2 청크 병렬에 배분하며, 8 MiB 이상의 단일 파일은 LZMA2 청크 병렬로 압축합니다. 해제는 CPU 수에 맞춰 LZMA2 디코더 스레드를 사용합니다. 원본 데이터를 통째로 메모리에 올리지 않습니다. 디렉터리 생성도 중복을 제거합니다.
+ZIP 중앙 디렉터리와 열린 파일 핸들을 공유하고, 스레드마다 독립적인 파일 위치와 256 KiB 읽기 버퍼를 사용합니다. 최대 16개 스레드가 큰 파일부터 병렬로 해제합니다. ZIP 압축은 여러 파일이면 파일 단위로, 8 MiB 이상의 단일 파일이면 1 MiB 청크 단위로 최대 16개 스레드에서 병렬 실행하고, 읽기 스레드가 다음 배치를 미리 읽는 동안 완성된 압축 스트림을 ZIP64를 포함한 최종 파일에 바로 기록합니다. AES-256으로 암호화하는 단일 파일도 병렬 압축 후 청크별 AES-CTR 암호화와 HMAC-SHA1 인증 코드를 적용합니다. JPEG·PNG·MP4 등 이미 압축된 형식은 다시 deflate하지 않고 저장합니다. 7Z는 파일별 독립 블록을 병렬 압축하고, 파일 수가 적으면 남는 CPU 스레드를 파일별 LZMA2 청크 병렬에 배분하며, 8 MiB 이상의 단일 파일은 LZMA2 청크 병렬로 압축합니다. TAR.GZ는 8 MiB 이상 입력을 2 MiB gzip 멤버로 나눠 병렬 압축한 뒤 순서대로 이어 붙입니다. 해제는 CPU 수에 맞춰 LZMA2 디코더 스레드를 사용합니다. 원본 데이터를 통째로 메모리에 올리지 않습니다. 디렉터리 생성도 중복을 제거합니다.
 
 - ZIP CRC / 7Z·RAR·스트림 체크섬 오류를 전파합니다.
 - 절대 경로, `..`, Windows 예약 이름, 중복·대소문자·유니코드 정규화 충돌, 링크·특수 파일을 검사합니다.
@@ -57,9 +62,28 @@ ZIP 중앙 디렉터리와 열린 파일 핸들을 공유하고, 스레드마다
 - 압축 중 원본 파일의 크기나 수정 시각이 계획 시점과 달라지면 압축을 중단합니다.
 - 기본 해제 한도 20 GiB, 설정 범위 1~2048 GiB, 파일당이 아닌 압축 파일 전체 한도입니다. 최대 항목 수는 100,000개입니다. 이는 출력 크기 제한이며 모든 외부 코덱의 메모리 할당 상한을 의미하지 않습니다.
 - 출력 파일은 임시 파일에서 완성한 뒤 디스크 동기화하고, 기존 파일을 대체하지 않는 방식으로 게시합니다.
-- 목록·압축·해제 모두 로컬에서 처리합니다. 앱은 파일을 서버로 전송하지 않습니다.
+- 진행률 표시에는 처리 속도와 남은 시간(ETA)이 함께 표시됩니다.
+- 분할 볼륨은 `.001`부터 연속된 번호를 이어 붙여 읽으며, 중간 볼륨이 빠지면 누락 오류로 중단합니다. 마지막 볼륨이 없거나 손상된 경우에도 압축 해제·검사가 실패합니다.
+- 목록·압축·해제·검사 모두 로컬에서 처리합니다. 앱은 파일을 서버로 전송하지 않습니다.
 
 성능 결과와 재현 방법: [검증 기록](VALIDATION.md), `artifacts/benchmark.json`.
+
+## CLI와 자동화
+
+`cargo build --release --manifest-path src-tauri/Cargo.toml --bin dalzip-cli`로 별도 CLI 실행 파일(`src-tauri/target/release/dalzip-cli.exe`)을 만들 수 있습니다.
+
+```sh
+dalzip-cli inspect archive.zip --json
+dalzip-cli extract archive.zip --output out --password-stdin --json
+dalzip-cli create backup.zip input-dir --level 6 --zip-zstd --split-mb 256 --json
+dalzip-cli create backup.tar.zst input-dir --format tar.zst --level 1
+dalzip-cli verify archive.zip --encoding auto --json
+```
+
+- 비밀번호는 `--password`, `--password-stdin`(한 줄 입력), 또는 `DALZIP_PASSWORD` 환경변수로 전달합니다. 출력하지 않으며 JSON 결과에도 포함하지 않습니다.
+- 지원 명령: `inspect`, `extract`, `verify`, `create`, `help`, `version`. 종료 코드는 성공 0, 작업 실패·무결성 문제 1, 사용법 오류 2입니다.
+- `extract`는 `--layout separate|here|named`, `--output <폴더>`, `--encoding auto|cp949|shift_jis`를 지원합니다. `create`는 `--format`, `--level 0|1|6|9`, `--zip-zstd`, `--zip-crypto`, `--encrypt-header`, `--split-mb`를 지원합니다.
+- `verify`는 문제를 발견하면 보고서를 출력한 뒤 종료 코드 1을 반환하므로 스크립트에서 검사할 수 있습니다.
 
 ## 개발과 빌드
 
@@ -78,7 +102,7 @@ macOS 패키지:
 bash scripts/build-macos.sh
 ```
 
-공개 서명 시 `DALZIP_SIGN_IDENTITY`를 지정합니다. 공증은 별도 배포 절차에서 수행해야 합니다. Finder 확장 코드는 `native/macos/FinderSync.swift`, 빌드는 `scripts/build-finder-extension.sh`입니다.
+공개 서명 시 `DALZIP_SIGN_IDENTITY`를 지정합니다. 공증은 별도 배포 절차에서 수행해야 합니다. Finder 확장 코드는 `native/macos/FinderSync.swift`, 이름 계산은 `native/macos/ArchiveName.swift`, 빌드는 `scripts/build-finder-extension.sh`, 이름 테스트는 macOS에서 `bash scripts/test-macos-native.sh`로 실행합니다.
 
 Windows에서 최초 `npm run check`/`npm test` 전에 `./scripts/build-windows-shell.ps1`로 탐색기 DLL을 생성합니다.
 

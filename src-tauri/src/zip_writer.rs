@@ -32,12 +32,15 @@ pub(crate) fn zip_options<'a>(
     level: i64,
     password: Option<&'a str>,
     zip_crypto: bool,
+    zip_zstd: bool,
 ) -> FileOptions<'a, ()> {
     use zip::unstable::write::FileOptionsExt;
     let stored = level == 0 || path.is_some_and(is_precompressed);
     let options = FileOptions::default()
         .compression_method(if stored {
             zip::CompressionMethod::Stored
+        } else if zip_zstd {
+            zip::CompressionMethod::Zstd
         } else {
             zip::CompressionMethod::Deflated
         })
@@ -112,6 +115,7 @@ fn write_zip_worker(
     range: Range<usize>,
     level: i64,
     password: Option<&str>,
+    zip_zstd: bool,
     parent: &Path,
     task: &Task<'_>,
 ) -> Result<ZipArchive<File>> {
@@ -123,14 +127,17 @@ fn write_zip_worker(
         verify_source(item)?;
         if item.directory {
             writer
-                .add_directory(&item.name, zip_options(None, level, password, false))
+                .add_directory(
+                    &item.name,
+                    zip_options(None, level, password, false, zip_zstd),
+                )
                 .map_err(err)?;
             continue;
         }
         writer
             .start_file(
                 item.name.as_str(),
-                zip_options(Some(&item.path), level, password, false)
+                zip_options(Some(&item.path), level, password, false, zip_zstd)
                     .large_file(item.size >= u32::MAX as u64),
             )
             .map_err(err)?;
@@ -168,8 +175,9 @@ pub(crate) fn parallel_single_file(
     items: &[Item],
     level: i64,
     zip_crypto: bool,
+    zip_zstd: bool,
 ) -> Option<&Item> {
-    if level == 0 || zip_crypto || thread_count() <= 1 {
+    if level == 0 || zip_crypto || zip_zstd || thread_count() <= 1 {
         return None;
     }
     let mut found = None;
@@ -691,12 +699,14 @@ pub(crate) fn write_zip_single_parallel(
     writer.flush().map_err(err)?;
     Ok(())
 }
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_zip_parallel(
     items: &[Item],
     parent: &Path,
     tmp: &mut tempfile::NamedTempFile,
     level: i64,
     password: Option<&str>,
+    zip_zstd: bool,
     task: &Task<'_>,
     cancel: &AtomicBool,
 ) -> Result<()> {
@@ -710,7 +720,7 @@ pub(crate) fn write_zip_parallel(
                     std::thread::Builder::new()
                         .name("dalzip-compress".into())
                         .spawn_scoped(scope, move || {
-                            write_zip_worker(items, range, level, password, parent, task)
+                            write_zip_worker(items, range, level, password, zip_zstd, parent, task)
                         })
                         .map_err(err)?,
                 );
@@ -734,8 +744,8 @@ pub(crate) fn write_zip_parallel(
     )?;
     // 작업별 ZIP을 압축된 그대로 복사해 원래 항목 순서를 유지합니다.
     let mut writer = ZipWriter::new(BufWriter::with_capacity(BUFFER, tmp.as_file_mut()));
-    if password.is_some() {
-        // AES 엔트리는 raw copy로 중앙 디렉터리의 AES 메서드(99)와 extra field를 정확히 유지합니다.
+    if password.is_some() || zip_zstd {
+        // AES·Zstd 엔트리는 raw copy로 중앙 디렉터리의 메서드와 extra field를 정확히 유지합니다.
         for mut archive in archives {
             for index in 0..archive.len() {
                 task.check()?;

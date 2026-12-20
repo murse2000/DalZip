@@ -71,6 +71,7 @@
 - core-foundation-sys 0.8.7 — MIT OR Apache-2.0
 - core-graphics 0.25.0 — MIT OR Apache-2.0
 - core-graphics-types 0.2.0 — MIT OR Apache-2.0
+- core_detect 1.0.0 — MIT/Apache-2.0
 - cpubits 0.1.1 — MIT OR Apache-2.0
 - cpufeatures 0.2.17 — MIT OR Apache-2.0
 - cpufeatures 0.3.1 — MIT OR Apache-2.0
@@ -118,6 +119,7 @@
 - either 1.18.0 — MIT OR Apache-2.0
 - embed-resource 3.0.11 — MIT
 - embed_plist 1.2.2 — MIT OR Apache-2.0
+- encoding_rs 0.8.44 — (Apache-2.0 OR MIT) AND BSD-3-Clause
 - endi 1.1.1 — MIT
 - enumflags2 0.7.12 — MIT OR Apache-2.0
 - enumflags2_derive 0.7.12 — MIT OR Apache-2.0
@@ -244,6 +246,7 @@
 - miniz_oxide 0.9.1 — MIT OR Zlib OR Apache-2.0
 - mio 1.2.3 — MIT
 - muda 0.19.3 — Apache-2.0 OR MIT
+- multiversion_no_op 1.0.0 — Apache-2.0 OR MIT
 - ndk 0.9.0 — MIT OR Apache-2.0
 - ndk-sys 0.6.0+11769913 — MIT OR Apache-2.0
 - new_debug_unreachable 1.0.6 — MIT

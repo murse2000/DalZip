@@ -2,6 +2,7 @@ pub mod archive;
 pub mod formats;
 mod integration;
 mod rar;
+mod split;
 mod updater;
 mod verification;
 mod zip_reader;
@@ -50,13 +51,16 @@ async fn inspect_archive(
     path: String,
     password: Option<String>,
     limit_gib: u64,
+    encoding: Option<String>,
 ) -> Result<archive::Info, String> {
     let password = password.filter(|value| !value.is_empty());
+    let encoding = archive::NameEncoding::parse(encoding.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || {
-        formats::inspect(
+        formats::inspect_with_encoding(
             &PathBuf::from(path),
             password.as_deref(),
             limit_gib.clamp(1, 2048) * 1024 * 1024 * 1024,
+            encoding,
         )
     })
     .await
@@ -69,6 +73,7 @@ fn parent_folder(path: &std::path::Path) -> Result<PathBuf, String> {
         .ok_or_else(|| "압축 파일의 상위 폴더를 찾을 수 없습니다.".into())
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn extract_archive(
     app: tauri::AppHandle,
     state: tauri::State<'_, State>,
@@ -77,11 +82,16 @@ async fn extract_archive(
     password: Option<String>,
     limit_gib: u64,
     layout: Option<String>,
+    encoding: Option<String>,
+    selection: Option<Vec<usize>>,
 ) -> Result<archive::Outcome, String> {
     if !(1..=2048).contains(&limit_gib) {
         return Err("해제 한도는 1~2048 GiB여야 합니다.".into());
     }
     let password = password.filter(|value| !value.is_empty());
+    let encoding = archive::NameEncoding::parse(encoding.as_deref())?;
+    let selected: Option<std::collections::HashSet<usize>> =
+        selection.map(|values| values.into_iter().collect());
     let archive_path = PathBuf::from(&path);
     let (placement, destination) = match layout.as_deref().unwrap_or("separate") {
         "separate" => (
@@ -95,7 +105,7 @@ async fn extract_archive(
     let guard = begin(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
-        formats::extract(
+        formats::extract_with_options(
             &archive_path,
             &destination,
             password.as_deref(),
@@ -105,6 +115,41 @@ async fn extract_archive(
                 let _ = app.emit("progress", p);
             },
             placement,
+            archive::ExtractOptions {
+                encoding,
+                selected: selected.as_ref(),
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn verify_archive(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, State>,
+    path: String,
+    password: Option<String>,
+    limit_gib: u64,
+    encoding: Option<String>,
+) -> Result<archive::VerifyReport, String> {
+    if !(1..=2048).contains(&limit_gib) {
+        return Err("검사 한도는 1~2048 GiB여야 합니다.".into());
+    }
+    let password = password.filter(|value| !value.is_empty());
+    let encoding = archive::NameEncoding::parse(encoding.as_deref())?;
+    let guard = begin(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        let _ = app.emit(
+            "job-phase",
+            "압축 파일의 체크섬과 데이터를 검사하고 있습니다",
+        );
+        formats::verify(
+            &PathBuf::from(path),
+            password.as_deref(),
+            limit_gib * 1024 * 1024 * 1024,
+            encoding,
         )
     })
     .await
@@ -124,6 +169,9 @@ struct CreateArchiveArgs {
     zip_crypto: bool,
     #[serde(default)]
     encrypt_header: bool,
+    #[serde(default)]
+    zip_zstd: bool,
+    split_size: Option<u64>,
 }
 #[tauri::command]
 async fn create_archive(
@@ -140,6 +188,8 @@ async fn create_archive(
         password,
         zip_crypto,
         encrypt_header,
+        zip_zstd,
+        split_size,
     } = args;
     let password = password.filter(|value| !value.is_empty());
     let guard = begin(&state)?;
@@ -155,6 +205,8 @@ async fn create_archive(
                 password: password.as_deref(),
                 encrypt_header,
                 zip_crypto,
+                zip_zstd,
+                split_size,
             },
             &_guard.0.cancel,
             &|p| {
@@ -231,6 +283,7 @@ pub fn run() {
             updater::install_update,
             inspect_archive,
             extract_archive,
+            verify_archive,
             create_archive,
             cancel_job,
             pending_files,
@@ -306,7 +359,7 @@ mod tests {
     #[test]
     fn parses_create_archive_request_fields() {
         let request: CreateArchiveArgs = serde_json::from_str(
-            r#"{"sources":["a.txt"],"output":"a.zip","level":6,"format":"zip","trashAfter":true,"password":"pw","zipCrypto":true,"encryptHeader":false}"#,
+            r#"{"sources":["a.txt"],"output":"a.zip","level":6,"format":"zip","trashAfter":true,"password":"pw","zipCrypto":true,"encryptHeader":false,"zipZstd":true,"splitSize":67108864}"#,
         )
         .unwrap();
         assert_eq!(request.sources, ["a.txt"]);
@@ -317,12 +370,16 @@ mod tests {
         assert_eq!(request.password.as_deref(), Some("pw"));
         assert!(request.zip_crypto);
         assert!(!request.encrypt_header);
+        assert!(request.zip_zstd);
+        assert_eq!(request.split_size, Some(64 * 1024 * 1024));
         let defaults: CreateArchiveArgs =
             serde_json::from_str(r#"{"sources":[],"output":"a.7z","level":1,"format":"7z"}"#)
                 .unwrap();
         assert!(!defaults.trash_after);
         assert!(!defaults.zip_crypto);
         assert!(!defaults.encrypt_header);
+        assert!(!defaults.zip_zstd);
+        assert!(defaults.split_size.is_none());
         assert!(defaults.password.is_none());
     }
     #[test]

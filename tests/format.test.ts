@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { bytes, e, name, stem } from '../src/format';
+import { bytes, e, eta, name, stem } from '../src/format';
 
 test('HTML 특수 문자를 이스케이프한다', () => {
     expect(e(`<b>"a" & 'b'</b>`)).toBe('&lt;b&gt;&quot;a&quot; &amp; &#39;b&#39;&lt;/b&gt;');
@@ -21,4 +21,13 @@ test('바이트 크기를 단위와 함께 표시한다', () => {
     expect(bytes(1024)).toBe('1 KB');
     expect(bytes(1536)).toBe('1.5 KB');
     expect(bytes(1024 ** 3)).toBe('1 GB');
+});
+
+test('남은 시간을 사람이 읽기 쉬운 형식으로 표시한다', () => {
+    expect(eta(null)).toBe('');
+    expect(eta(0.2)).toBe('1초 미만');
+    expect(eta(1.2)).toBe('2초');
+    expect(eta(60)).toBe('1분');
+    expect(eta(125)).toBe('2분 5초');
+    expect(eta(3600 + 120)).toBe('1시간 2분');
 });
