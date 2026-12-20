@@ -1,6 +1,6 @@
 [package]
 name = "dalzip"
-version = "0.1.3"
+version = "0.1.4"
 description = "달베어의 빠르고 안전한 ZIP 도구"
 authors = ["dalbear"]
 edition = "2021"
