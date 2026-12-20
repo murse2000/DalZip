@@ -161,3 +161,11 @@ Release 빌드(`compress_bench`, 3회 중앙값, Windows 11 x64 Core i9-13900K 3
 - ZIP 1-pass는 읽기 스레드 prefetch(`sync_channel` 2, 16청크 window)로 압축·쓰기와 읽기를 겹칩니다. AES-256 단일 파일도 같은 병렬 경로에서 PBKDF2-HMAC-SHA1 키 유도 후 청크별 AES-CTR 암호화와 HMAC-SHA1 인증 코드를 적용합니다.
 - 7Z는 코어 수 기준 MT 상한(레벨 9는 16, 그 외 32)을 두고, 파일 수가 적을 때 남는 스레드를 파일별 LZMA2 MT에 배분합니다.
 - 최종 Rust 테스트 31개, Vitest 12개, Windows 탐색기 확장 C++ 테스트, `npm run check` 통과. Release 바이너리는 최종 코드 기준으로 다시 빌드했습니다.
+
+## v0.1.3 공개 검증
+
+- 공개 릴리스: https://github.com/murse2000/DalZip/releases/tag/v0.1.3 (Latest, 2026-12-20T04:04:18Z)
+- GitHub Actions run: https://github.com/murse2000/DalZip/actions/runs/50577388093 — macOS·Windows 빌드, 테스트, 서명, Windows 업그레이드 테스트(v0.1.0 → v0.1.3, 이전 탐색기 DLL이 로드된 상태), 릴리스 공개가 모두 성공했습니다.
+- 공개 자산: `DalZip-0.1.3-arm64.dmg`, `DalZip-0.1.3-arm64.app.tar.gz`(+`.sig`), `DalZip-0.1.3-x64-setup.exe`(+`.sig`), `latest.json`, `SHA256SUMS.txt`.
+- 업데이트 피드 확인: https://github.com/murse2000/DalZip/releases/latest/download/latest.json → `version` 0.1.3, `darwin-aarch64`/`windows-x86_64` URL과 minisign 서명(420/416바이트), 릴리스 노트 포함.
+- v0.1.2 앱에서의 실제 자동 업데이트 설치는 로컬에서 재현하지 않았고, 공개 피드·서명 검증, 업데이트 동의 UI 단위 테스트 6개, Windows 설치 파일 업그레이드 테스트로 확인했습니다. 0.1.0 사용자는 v0.1.1 이상을 한 번 직접 설치해야 합니다.
