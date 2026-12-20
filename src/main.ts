@@ -22,7 +22,7 @@ type ShellAction = 'open' | 'compress' | 'extract-here' | 'extract-named';
 type BatchSummary = { success: number; failures: { name: string; error: string }[] };
 let page: 'home' | 'archive' | 'create' | 'settings' = 'home';
 let info: Info | null = null, sources: string[] = [], busy = false, loading = false, os = 'macos';
-let appVersion = '0.1.4', updating = false;
+let appVersion = '0.1.5', updating = false;
 let checkForUpdates: ((manual?: boolean) => Promise<void>) | undefined;
 let jobTitle = '', progress: Progress | null = null, outcome: Outcome | null = null, batchSummary: BatchSummary | null = null;
 const extensions = ['zip','zipx','7z','rar','tar','gz','tgz','bz2','tbz2','xz','txz','zst'];
