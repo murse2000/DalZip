@@ -70,7 +70,7 @@ ZIP 중앙 디렉터리와 열린 파일 핸들을 공유하고, 스레드마다
 
 ## CLI와 자동화
 
-`cargo build --release --manifest-path src-tauri/Cargo.toml --bin dalzip-cli`로 별도 CLI 실행 파일(`src-tauri/target/release/dalzip-cli.exe`)을 만들 수 있습니다.
+`cargo build --release --manifest-path src-tauri/Cargo.toml --bin dalzip-cli`로 별도 CLI 실행 파일(`src-tauri/target/release/dalzip-cli.exe`)을 만들 수 있습니다. Windows 릴리즈 설치 파일에는 `dalzip-cli.exe`도 함께 설치됩니다.
 
 ```sh
 dalzip-cli inspect archive.zip --json

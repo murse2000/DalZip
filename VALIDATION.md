@@ -253,3 +253,22 @@ v0.1.3 공개 후 제안한 추가 기능 7가지를 작업 트리에 구현해 
 - ZIP Zstd는 Bandizip 7.46 및 최신 일부 도구에서 지원되지만 모든 운영체제 기본 해제 도구와 호환되는 것은 아니므로 기본값은 Deflate로 유지했습니다.
 - 선택 추출·인코딩·무결성·새 생성 옵션의 전체 GUI 수동 시나리오는 Windows 데스크톱 앱에서 추가 확인이 필요합니다. 이번 라운드에서는 TypeScript/Vite 빌드와 Vitest, Tauri 명령·백엔드·CLI 테스트로 검증했습니다.
 - v0.1.3이 최신 공개 릴리스이며, 위 변경은 커밋되지 않은 작업 트리에 있습니다.
+
+## v0.1.4 공개 및 v0.1.5 수정 릴리즈 검증
+
+### v0.1.4 Windows 패키징 문제와 수정
+
+- v0.1.4 GitHub Actions run `50596498747`(macOS·Windows·release)은 성공했고 2026-12-20T07:46:20Z에 공개됐습니다.
+- 공개된 v0.1.4 Windows 설치 파일(`DalZip-0.1.4-x64-setup.exe`)을 별도 폴더에 설치해 보니 `dalzip-cli.exe`만 설치되고 주 실행 파일 `dalzip.exe`가 누락되는 문제를 발견했습니다. `src-tauri/src/bin/dalzip-cli.rs` 추가 이후 Tauri가 보조 바이너리를 주 번들 바이너리로 선택한 것이 원인이었습니다.
+- 즉시 v0.1.4를 pre-release로 전환하고 latest 해제 및 철회 안내로 제목·본문을 수정해 `latest` 업데이트 피드가 v0.1.3을 유지하도록 했습니다.
+- `src-tauri/Cargo.toml`에 `default-run = "dalzip"`을 추가(커밋 `2572ccb`)하고 v0.1.5로 버전을 올렸습니다(커밋 `cac4e35`). 로컬 NSIS 빌드 설치 폴더에서 `dalzip.exe` 0.1.5, `DalZipShell-0.1.5.dll` 설치와 앱 실행을 먼저 확인한 뒤 v0.1.5를 태그·푸시했습니다.
+
+### v0.1.5 공개 검증
+
+- 공개 릴리스: https://github.com/murse2000/DalZip/releases/tag/v0.1.5 (Latest, 2026-12-20T08:11:42Z)
+- GitHub Actions run: https://github.com/murse2000/DalZip/actions/runs/50598693357 — macOS(`macos-15`), Windows(`windows-latest`), release 작업 모두 성공했습니다. macOS Swift 이름 테스트 단계도 통과했습니다.
+- 공개 자산: `DalZip-0.1.5-arm64.dmg`, `DalZip-0.1.5-arm64.app.tar.gz`(+`.sig`), `DalZip-0.1.5-x64-setup.exe`(+`.sig`), `latest.json`, `SHA256SUMS.txt`.
+- 업데이트 피드: https://github.com/murse2000/DalZip/releases/latest/download/latest.json → `version` 0.1.5, `darwin-aarch64`/`windows-x86_64` URL과 minisign 서명(420/416바이트), 릴리스 노트 포함. `latest.json` SHA-256(`fdab821e...`)이 공개 `SHA256SUMS.txt`와 일치하며 GitHub latest API도 v0.1.5를 반환합니다.
+- 공식 Windows 설치 파일 `DalZip-0.1.5-x64-setup.exe` SHA-256은 `a435c370c7e2541905bed37b37e3a4997fbcbfa7fe3b4722587f7d2deb7a9cd8`로 공개 체크섬과 일치합니다. 별도 폴더에 새로 설치해 `dalzip.exe` 0.1.5(16,847,872바이트), `dalzip-cli.exe` 0.1.5, `DalZipShell-0.1.5.dll`을 확인했고 `dalzip-cli --version`이 0.1.5를 출력하며 앱이 `DalZip` 창으로 실행되는 것을 확인했습니다.
+- 실제 인앱 업데이트 검증(v0.1.3 → v0.1.5, Windows 11): v0.1.3을 설치해 실행하자 `DalZip 0.1.5 새 버전이 있습니다.` 배너와 v0.1.5 릴리스 노트 동의 대화상자가 표시됐습니다. `업데이트 설치` 후 서명 검증·재시작을 거쳐 `dalzip.exe` 0.1.5, `dalzip-cli.exe`, `DalZipShell-0.1.5.dll` 설치 및 COM 등록을 확인했고 업데이트 배너가 사라졌습니다.
+- v0.1.4를 이미 설치해 `dalzip.exe`가 없는 사용자는 앱 내 업데이트를 실행할 수 없으므로 v0.1.5 Windows 설치 파일을 직접 설치해야 합니다. v0.1.3 및 정상 설치된 이전 버전 사용자는 앱 내 동의 기반 업데이트를 사용할 수 있습니다.
