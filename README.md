@@ -4,8 +4,8 @@ Apple Silicon과 Windows x64용 로컬 압축 앱입니다. MultiXterm의 달베
 
 ## 실행과 설치
 
-- macOS: `artifacts/DalZip.app` 또는 `artifacts/DalZip-0.1.6-arm64.dmg`. DMG를 열고 DalZip을 응용 프로그램 폴더로 옮깁니다.
-- Windows: `artifacts/DalZip-0.1.6-x64-setup.exe`. Windows 11 x64용입니다. WebView2가 없는 경우 설치 프로그램이 해당 런타임을 설치합니다. Mac 교차 빌드의 UnRAR SIMD 코드는 AES-NI / SSE4.1을 지원하는 CPU를 대상으로 합니다.
+- macOS: `artifacts/DalZip.app` 또는 `artifacts/DalZip-0.1.7-arm64.dmg`. DMG를 열고 DalZip을 응용 프로그램 폴더로 옮깁니다.
+- Windows: `artifacts/DalZip-0.1.7-x64-setup.exe`. Windows 11 x64용입니다. WebView2가 없는 경우 설치 프로그램이 해당 런타임을 설치합니다. Mac 교차 빌드의 UnRAR SIMD 코드는 AES-NI / SSE4.1을 지원하는 CPU를 대상으로 합니다.
 - 파일 연결: 앱의 **설정 및 파일 연결**에서 확장자를 선택합니다. macOS는 Launch Services를 통해 설정하고, Windows는 연결 후보 등록 후 기본 앱 설정을 엽니다. Windows의 최종 기본 앱 선택은 사용자에게 있습니다.
 - Finder 메뉴: Finder 확장이 포함되어 있습니다. 설정의 **Finder 확장 등록 및 설정 열기**를 사용하고, 시스템 설정 → 일반 → 로그인 항목 및 확장 프로그램 → Finder에서 DalZip을 켭니다. 운영체제 버전에 따라 ‘확장 프로그램’ 위치가 다를 수 있습니다.
 - Windows 메뉴: 설치 프로그램이 탐색기 확장을 등록합니다. Windows 11에서는 **추가 옵션 표시**에서 확인합니다. 앱 설정에서도 다시 등록할 수 있습니다.
