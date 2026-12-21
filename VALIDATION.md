@@ -288,3 +288,12 @@ v0.1.3 공개 후 제안한 추가 기능 7가지를 작업 트리에 구현해 
   - 일반 실행(인자 없음): 메인 창 `DalZip`이 정상 표시되고 CDP 대상이 `index.html`임을 확인했습니다.
   - 일반 실행 중 두 번째 인스턴스로 `--extract-to` 실행: 프로세스는 1개, 메인 창은 유지되고 진행 창만 열렸으며 진행 창을 닫은 뒤에도 메인 창이 유지됐습니다.
 - 자동 검증: Rust 라이브러리 38개 + CLI 1개, Vitest 13개, TypeScript/Vite 빌드, Clippy 통과. 변경 사항은 아직 커밋·릴리즈하지 않았습니다(v0.1.5가 최신 공개 버전).
+
+## v0.1.6 공개 검증
+
+- 공개 릴리스: https://github.com/murse2000/DalZip/releases/tag/v0.1.6 (Latest, 2026-12-21T15:03:44Z)
+- GitHub Actions run: https://github.com/murse2000/DalZip/actions/runs/50826772266 — macOS(`macos-15`)·Windows(`windows-latest`) 빌드, 테스트, 서명, Windows 업그레이드 테스트(v0.1.0 → v0.1.6), 릴리스 공개가 모두 성공했습니다.
+- 공개 자산: `DalZip-0.1.6-arm64.dmg`(10,253,197B), `DalZip-0.1.6-arm64.app.tar.gz`(9,631,578B + `.sig`), `DalZip-0.1.6-x64-setup.exe`(6,315,425B + `.sig`), `latest.json`(2,403B), `SHA256SUMS.txt`.
+- 업데이트 피드: https://github.com/murse2000/DalZip/releases/latest/download/latest.json → `version` 0.1.6, `pub_date` 2026-12-21T15:03:39.884Z, `darwin-aarch64`/`windows-x86_64` URL과 minisign 서명(420/416바이트), 릴리스 노트 포함. `latest.json` SHA-256(`3e5bc331...`)이 공개 `SHA256SUMS.txt`와 일치하고 GitHub latest API도 v0.1.6을 반환합니다.
+- Windows 설치 파일 `DalZip-0.1.6-x64-setup.exe`의 SHA-256은 `ae7446426f034c645c0b5200db001544f99294bce7ce715fb55ce9e9c5617997`로 공개 체크섬과 일치합니다.
+- 배포 후 로컬 Windows 설치본에서 `dalzip.exe` 0.1.6, `DalZipShell-0.1.6.dll` COM 등록을 확인했고, 탐색기 우클릭 해제 진행 창(`압축 풀기 - <파일명>`)이 실제 설치본에서 정상 표시되는 것을 확인했습니다.
