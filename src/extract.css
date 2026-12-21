@@ -1,0 +1,34 @@
+html, body { margin: 0; width: 100%; height: 100%; min-width: 0 !important; overflow: hidden; background: #0b1020; color: #e7edf9; user-select: none; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", sans-serif; font-size: 13px; }
+#app { width: 100%; height: 100%; }
+.extract-shell { width: 100%; height: 100%; box-sizing: border-box; padding: 18px 20px; display: flex; flex-direction: column; justify-content: center; gap: 11px; background: linear-gradient(155deg, #13203a 0%, #0b1325 100%); }
+.ex-title-row { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.ex-title-row > div { flex: 1; min-width: 0; }
+.ex-title-row h1 { margin: 0; font-size: 14px; line-height: 1.4; font-weight: 600; letter-spacing: -.2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #e8f1ff; }
+.ex-title-row p { margin: 3px 0 0; color: #8da4c3; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ex-percent { font-size: 17px; font-weight: 650; color: #b8d8ff; min-width: 46px; text-align: right; }
+.ex-spinner { width: 22px; height: 22px; flex-shrink: 0; border-radius: 50%; border: 2px solid rgba(159, 201, 255, .2); border-top-color: #9fc9ff; animation: ex-spin 1s linear infinite; }
+@keyframes ex-spin { to { transform: rotate(360deg); } }
+.ex-badge { width: 26px; height: 26px; flex-shrink: 0; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 700; }
+.ex-badge.ok { background: rgba(127, 211, 176, .15); color: #9cdebc; border: 1px solid rgba(127, 211, 176, .4); }
+.ex-badge.error { background: rgba(243, 167, 167, .15); color: #ffb3b3; border: 1px solid rgba(243, 167, 167, .4); }
+.ex-track { height: 13px; border-radius: 8px; background: rgba(168, 207, 255, .1); border: 1px solid rgba(182, 212, 255, .14); overflow: hidden; }
+.ex-track span { display: block; height: 100%; border-radius: 8px; background: linear-gradient(90deg, #78a9fa, #b0e6ff); transition: width .15s ease; }
+.ex-meta { display: flex; justify-content: space-between; align-items: center; gap: 12px; color: #9db4d3; font-size: 11px; min-height: 16px; }
+.ex-meta.muted { color: #7389a8; font-size: 10px; }
+.ex-file { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ex-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 2px; }
+.ex-button { padding: 8px 17px; border-radius: 8px; border: 1px solid rgba(180, 209, 255, .18); background: rgba(164, 199, 255, .08); color: #dce9ff; font-size: 12px; font-weight: 500; cursor: pointer; transition: background .15s, border-color .15s; }
+.ex-button:hover:not(:disabled) { background: rgba(164, 199, 255, .16); border-color: rgba(180, 209, 255, .3); }
+.ex-button:disabled { opacity: .45; cursor: default; }
+.ex-button.primary { background: linear-gradient(135deg, #a3ceff, #87adf0); color: #11284e; border-color: rgba(215, 234, 255, .4); font-weight: 650; }
+.ex-button.primary:hover:not(:disabled) { background: linear-gradient(135deg, #b3d8ff, #a2c0f6); }
+.ex-summary { margin: 0; color: #b6c9e4; font-size: 12px; }
+.ex-path { margin: 0; color: #7894b7; font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ex-hint { margin: 0; color: #8fb59f; font-size: 11px; line-height: 1.5; }
+.ex-error { margin: 0; color: #f3b4b4; font-size: 11px; line-height: 1.6; word-break: break-word; max-height: 70px; overflow: auto; user-select: text; }
+.password-dialog { width: min(380px, calc(100vw - 36px)); padding: 20px; border-radius: 14px; }
+.password-dialog h2 { font-size: 16px; margin: 0 0 8px; }
+.password-dialog p { margin: 0 0 14px; font-size: 11px; }
+.password-dialog input { width: 100%; padding: 9px 11px; }
+.password-dialog form > div { margin-top: 14px; display: flex; justify-content: flex-end; gap: 8px; }

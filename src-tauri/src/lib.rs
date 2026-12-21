@@ -14,7 +14,7 @@ use std::{
         Arc, Mutex,
     },
 };
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 #[derive(Default)]
 struct Jobs {
@@ -25,6 +25,7 @@ struct Jobs {
 struct State {
     jobs: Arc<Jobs>,
     pending: Mutex<Vec<OpenRequest>>,
+    extract_pending: Mutex<Vec<OpenRequest>>,
 }
 #[derive(serde::Serialize)]
 struct OpenRequest {
@@ -240,6 +241,23 @@ fn cancel_job(state: tauri::State<'_, State>) {
 fn pending_files(state: tauri::State<'_, State>) -> Vec<OpenRequest> {
     std::mem::take(&mut *state.pending.lock().unwrap())
 }
+#[tauri::command]
+fn take_extract_tasks(state: tauri::State<'_, State>) -> Vec<OpenRequest> {
+    std::mem::take(&mut *state.extract_pending.lock().unwrap())
+}
+#[tauri::command]
+fn close_extract_window(app: tauri::AppHandle) {
+    let main_visible = app
+        .get_webview_window("main")
+        .and_then(|window| window.is_visible().ok())
+        .unwrap_or(false);
+    if let Some(window) = app.get_webview_window("extract") {
+        let _ = window.destroy();
+    }
+    if !main_visible {
+        app.exit(0);
+    }
+}
 fn parse_open_args(args: impl IntoIterator<Item = String>) -> (Vec<String>, &'static str) {
     let mut paths = Vec::new();
     let mut action = "open";
@@ -253,8 +271,53 @@ fn parse_open_args(args: impl IntoIterator<Item = String>) -> (Vec<String>, &'st
     }
     (paths, action)
 }
+fn show_extract_window(app: &tauri::AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("extract") {
+        window.show().map_err(|e| e.to_string())?;
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    } else {
+        let window = WebviewWindowBuilder::new(
+            app,
+            "extract",
+            WebviewUrl::App("extract.html".into()),
+        )
+        .title("DalZip 압축 풀기")
+        .inner_size(520.0, 280.0)
+        .resizable(false)
+        .maximizable(false)
+        .minimizable(true)
+        .build()
+        .map_err(|e| e.to_string())?;
+        window.show().map_err(|e| e.to_string())?;
+        let _ = window.set_focus();
+    }
+    let _ = app.emit("extract-queue", ());
+    Ok(())
+}
 fn receive(app: &tauri::AppHandle, paths: Vec<String>, action: &str) {
     if paths.is_empty() {
+        return;
+    }
+    if action == "extract-here" || action == "extract-named" {
+        app.state::<State>()
+            .extract_pending
+            .lock()
+            .unwrap()
+            .push(OpenRequest {
+                paths,
+                action: action.to_owned(),
+            });
+        if show_extract_window(app).is_err() {
+            let state = app.state::<State>();
+            let queued = std::mem::take(&mut *state.extract_pending.lock().unwrap());
+            state.pending.lock().unwrap().extend(queued);
+            let _ = app.emit("open-files", ());
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }
         return;
     }
     let state = app.state::<State>();
@@ -287,6 +350,8 @@ pub fn run() {
             create_archive,
             cancel_job,
             pending_files,
+            take_extract_tasks,
+            close_extract_window,
             integration::reveal,
             integration::set_default,
             integration::platform,
@@ -304,6 +369,16 @@ pub fn run() {
         })
         .setup(|app| {
             let (paths, action) = parse_open_args(std::env::args().skip(1));
+            let extract_launch =
+                matches!(action, "extract-here" | "extract-named") && !paths.is_empty();
+            if let Some(window) = app.get_webview_window("main") {
+                if extract_launch {
+                    let _ = window.hide();
+                } else {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
             receive(app.handle(), paths, action);
             Ok(())
         })
