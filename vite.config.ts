@@ -7,6 +7,7 @@ export default defineConfig({
             input: {
                 main: resolve('index.html'),
                 extract: resolve('extract.html'),
+                compress: resolve('compress.html'),
             },
         },
     },

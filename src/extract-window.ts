@@ -26,12 +26,39 @@ let cancelled = false;
 let closeAfterCancel = false;
 let folderOpened = false;
 let lastSuccessPath: string | null = null;
+let autoClose = false;
+let openFolderOnDone = true;
+let readyForTasks = false;
+let saveChain: Promise<void> = Promise.resolve();
+let autoCloseTimer: ReturnType<typeof setTimeout> | undefined;
+let autoCloseTicker: ReturnType<typeof setInterval> | undefined;
+let closeCountdown: number | null = null;
 let limit = Number(localStorage.getItem('dalzip-limit') || 20);
 if (!Number.isInteger(limit) || limit < 1 || limit > 2048) limit = 20;
 
 void appWindow.setTitle('DalZip 압축 풀기').catch(() => {});
 
 const displayPath = (path: string) => path.replace(/^\\\\\?\\/, '');
+type ExtractSettings = { autoClose: boolean; openFolder: boolean };
+async function loadSettings() {
+    try {
+        const settings = await invoke<ExtractSettings>('get_extract_settings');
+        autoClose = settings.autoClose;
+        openFolderOnDone = settings.openFolder;
+    } catch {
+        // 설정 파일을 읽지 못하면 기본값(자동 닫기 꺼짐, 폴더 열기 켜짐)을 사용합니다.
+    }
+}
+function persistSettings() {
+    const payload = { autoClose, openFolder: openFolderOnDone };
+    saveChain = saveChain.catch(() => {}).then(async () => {
+        try {
+            await invoke('set_extract_settings', payload);
+        } catch {
+            // 설정 저장 실패는 다음 변경에서 다시 시도합니다.
+        }
+    });
+}
 function render() {
     if (viewState === 'running' || busy) {
         const pct = progress?.total ? Math.min(100, progress.completed / progress.total * 100) : 0;
@@ -51,11 +78,16 @@ function render() {
         return;
     }
     if (viewState === 'done' && outcome) {
+        const hint = `${folderOpened ? '폴더를 열었습니다.' : '폴더 열기를 눌러 결과를 확인하세요.'}${closeCountdown !== null ? ` ${closeCountdown}초 후 자동으로 닫힙니다.` : ''}`;
         root.innerHTML = `<main class="extract-shell" aria-live="polite">
             <div class="ex-title-row"><span class="ex-badge ok">✓</span><div><h1>압축 풀기 완료</h1><p title="${e(name(active?.path || ''))}">${e(name(active?.path || ''))}</p></div></div>
             <p class="ex-summary">${outcome.files.toLocaleString()}개 파일 · ${bytes(outcome.bytes)} · ${outcome.seconds.toFixed(2)}초</p>
             <p class="ex-path" title="${e(displayPath(outcome.path))}">${e(displayPath(outcome.path))}</p>
-            <p class="ex-hint">${folderOpened ? '압축을 푼 폴더를 열었습니다. 폴더를 다시 열거나 창을 닫을 수 있습니다.' : '압축을 풀었습니다. 폴더 열기를 눌러 결과를 확인하세요.'}</p>
+            <p class="ex-hint">${e(hint)}</p>
+            <div class="ex-options">
+                <label class="ex-check"><input type="checkbox" id="auto-close" ${autoClose ? 'checked' : ''}> 자동으로 창 닫기 (3초 후)</label>
+                <label class="ex-check"><input type="checkbox" id="open-folder" ${openFolderOnDone ? 'checked' : ''}> 폴더 열기</label>
+            </div>
             <div class="ex-actions"><button type="button" class="ex-button primary" data-action="open">폴더 열기</button><button type="button" class="ex-button" data-action="close">닫기</button></div>
         </main>`;
         return;
@@ -71,6 +103,44 @@ function render() {
     root.innerHTML = `<main class="extract-shell" aria-live="polite"><div class="ex-title-row"><span class="ex-spinner"></span><div><h1>압축 풀기 준비 중</h1><p>작업을 확인하고 있습니다…</p></div></div></main>`;
 }
 
+function clearAutoClose() {
+    if (autoCloseTimer !== undefined) {
+        clearTimeout(autoCloseTimer);
+        autoCloseTimer = undefined;
+    }
+    if (autoCloseTicker !== undefined) {
+        clearInterval(autoCloseTicker);
+        autoCloseTicker = undefined;
+    }
+    closeCountdown = null;
+}
+function scheduleAutoClose() {
+    clearAutoClose();
+    if (!autoClose || viewState !== 'done' || busy || queue.length > 0) return;
+    const deadline = Date.now() + 3000;
+    closeCountdown = 3;
+    render();
+    autoCloseTicker = setInterval(() => {
+        if (viewState !== 'done' || !autoClose || busy) {
+            clearAutoClose();
+            render();
+            return;
+        }
+        const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+        if (remaining !== closeCountdown) {
+            closeCountdown = remaining;
+            render();
+        }
+    }, 200);
+    autoCloseTimer = setTimeout(() => {
+        clearAutoClose();
+        if (viewState === 'done' && autoClose && !busy) {
+            void closeWindow();
+        } else {
+            render();
+        }
+    }, 3000);
+}
 async function openFolder(path: string) {
     try {
         await invoke('open_folder', { path });
@@ -80,13 +150,31 @@ async function openFolder(path: string) {
     }
 }
 async function closeWindow() {
+    clearAutoClose();
+    await saveChain.catch(() => {});
     try {
         await invoke('close_extract_window');
     } catch {
         await appWindow.close().catch(() => {});
     }
 }
+async function requestClose() {
+    if (busy) {
+        closeAfterCancel = true;
+        cancelled = true;
+        try {
+            await invoke('cancel_job');
+        } catch {
+            // ignore
+        }
+        document.querySelector<HTMLDialogElement>('dialog[open]')?.close('cancel');
+        render();
+        return;
+    }
+    await closeWindow();
+}
 async function runTask(item: Task) {
+    clearAutoClose();
     active = item;
     busy = true;
     cancelled = false;
@@ -107,17 +195,20 @@ async function runTask(item: Task) {
                 limitGib: limit,
                 layout: item.layout,
             });
+            clearAutoClose();
             outcome = result;
             busy = false;
             progress = null;
             errorMessage = '';
             viewState = 'done';
-            if (queue.length) lastSuccessPath = result.path;
-            render();
-            if (!queue.length) {
-                folderOpened = await openFolder(result.path);
-                if (folderOpened) lastSuccessPath = null;
+            if (queue.length) {
+                lastSuccessPath = result.path;
                 render();
+            } else {
+                lastSuccessPath = null;
+                folderOpened = openFolderOnDone ? await openFolder(result.path) : false;
+                render();
+                scheduleAutoClose();
             }
             return;
         } catch (caught) {
@@ -163,7 +254,7 @@ async function processQueue() {
     if (busy || closeAfterCancel) return;
     const item = queue.shift();
     if (!item) {
-        if (lastSuccessPath) {
+        if (lastSuccessPath && openFolderOnDone) {
             const target = lastSuccessPath;
             lastSuccessPath = null;
             await openFolder(target);
@@ -207,6 +298,13 @@ async function retryTask() {
     if (viewState === 'done' && queue.length && !busy) void processQueue();
 }
 
+for (const control of document.querySelectorAll<HTMLElement>('[data-window]')) {
+    control.addEventListener('click', () => {
+        const action = control.dataset.window;
+        if (action === 'minimize') void appWindow.minimize().catch(() => {});
+        else if (action === 'close') void requestClose();
+    });
+}
 root.addEventListener('click', event => {
     const target = (event.target as HTMLElement).closest<HTMLElement>('[data-action]');
     if (!target) return;
@@ -216,27 +314,48 @@ root.addEventListener('click', event => {
     else if (action === 'close') void closeWindow();
     else if (action === 'retry') void retryTask();
 });
+root.addEventListener('change', event => {
+    const target = event.target as HTMLInputElement;
+    if (target.id === 'auto-close') {
+        autoClose = target.checked;
+        persistSettings();
+        if (autoClose && viewState === 'done' && !busy && queue.length === 0) {
+            scheduleAutoClose();
+            render();
+        } else {
+            clearAutoClose();
+            render();
+        }
+    } else if (target.id === 'open-folder') {
+        openFolderOnDone = target.checked;
+        persistSettings();
+        if (openFolderOnDone && viewState === 'done' && outcome && !busy) {
+            void openFolder(outcome.path).then(opened => {
+                folderOpened = opened;
+                if (opened) lastSuccessPath = null;
+                render();
+            });
+        } else {
+            render();
+        }
+    }
+});
 void listen<Progress>('progress', event => {
     if (!busy || !active) return;
     progress = event.payload;
     render();
 });
-void listen('extract-queue', () => { void pollTasks(); });
+void listen('extract-queue', () => {
+    if (readyForTasks) void pollTasks();
+});
 void appWindow.onCloseRequested(async event => {
     event.preventDefault();
-    if (busy) {
-        closeAfterCancel = true;
-        cancelled = true;
-        try {
-            await invoke('cancel_job');
-        } catch {
-            // ignore
-        }
-        document.querySelector<HTMLDialogElement>('dialog[open]')?.close('cancel');
-        render();
-        return;
-    }
-    await closeWindow();
+    await requestClose();
 });
 render();
-void pollTasks();
+void (async () => {
+    await loadSettings();
+    readyForTasks = true;
+    render();
+    await pollTasks();
+})();

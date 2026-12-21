@@ -1,4 +1,5 @@
 pub mod archive;
+mod extract_settings;
 pub mod formats;
 mod integration;
 mod rar;
@@ -26,6 +27,7 @@ struct State {
     jobs: Arc<Jobs>,
     pending: Mutex<Vec<OpenRequest>>,
     extract_pending: Mutex<Vec<OpenRequest>>,
+    compress_pending: Mutex<Vec<OpenRequest>>,
 }
 #[derive(serde::Serialize)]
 struct OpenRequest {
@@ -246,17 +248,28 @@ fn take_extract_tasks(state: tauri::State<'_, State>) -> Vec<OpenRequest> {
     std::mem::take(&mut *state.extract_pending.lock().unwrap())
 }
 #[tauri::command]
-fn close_extract_window(app: tauri::AppHandle) {
+fn take_compress_tasks(state: tauri::State<'_, State>) -> Vec<OpenRequest> {
+    std::mem::take(&mut *state.compress_pending.lock().unwrap())
+}
+fn close_progress_window(app: &tauri::AppHandle, label: &str) {
     let main_visible = app
         .get_webview_window("main")
         .and_then(|window| window.is_visible().ok())
         .unwrap_or(false);
-    if let Some(window) = app.get_webview_window("extract") {
+    if let Some(window) = app.get_webview_window(label) {
         let _ = window.destroy();
     }
     if !main_visible {
         app.exit(0);
     }
+}
+#[tauri::command]
+fn close_extract_window(app: tauri::AppHandle) {
+    close_progress_window(&app, "extract");
+}
+#[tauri::command]
+fn close_compress_window(app: tauri::AppHandle) {
+    close_progress_window(&app, "compress");
 }
 fn parse_open_args(args: impl IntoIterator<Item = String>) -> (Vec<String>, &'static str) {
     let mut paths = Vec::new();
@@ -271,36 +284,67 @@ fn parse_open_args(args: impl IntoIterator<Item = String>) -> (Vec<String>, &'st
     }
     (paths, action)
 }
-fn show_extract_window(app: &tauri::AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("extract") {
+#[cfg(target_os = "windows")]
+fn round_window_corners(window: &tauri::WebviewWindow) {
+    use std::ffi::c_void;
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            attribute: u32,
+            value: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+    if let Ok(hwnd) = window.hwnd() {
+        let preference: u32 = DWMWCP_ROUND;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd.0,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                std::ptr::addr_of!(preference).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+#[cfg(not(target_os = "windows"))]
+fn round_window_corners(_window: &tauri::WebviewWindow) {}
+
+fn show_progress_window(
+    app: &tauri::AppHandle,
+    label: &str,
+    page: &str,
+    title: &str,
+) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(label) {
         window.show().map_err(|e| e.to_string())?;
         let _ = window.unminimize();
         let _ = window.set_focus();
     } else {
-        let window = WebviewWindowBuilder::new(
-            app,
-            "extract",
-            WebviewUrl::App("extract.html".into()),
-        )
-        .title("DalZip 압축 풀기")
-        .inner_size(520.0, 280.0)
-        .resizable(false)
-        .maximizable(false)
-        .minimizable(true)
-        .build()
-        .map_err(|e| e.to_string())?;
+        let window = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
+            .title(title)
+            .inner_size(320.0, 150.0)
+            .resizable(false)
+            .maximizable(false)
+            .minimizable(true)
+            .decorations(false)
+            .shadow(true)
+            .build()
+            .map_err(|e| e.to_string())?;
+        round_window_corners(&window);
         window.show().map_err(|e| e.to_string())?;
         let _ = window.set_focus();
     }
-    let _ = app.emit("extract-queue", ());
+    let _ = app.emit(&format!("{label}-queue"), ());
     Ok(())
 }
-fn receive(app: &tauri::AppHandle, paths: Vec<String>, action: &str) {
-    if paths.is_empty() {
-        return;
-    }
-    if action == "extract-here" || action == "extract-named" {
-        app.state::<State>()
+fn receive_progress(app: &tauri::AppHandle, paths: Vec<String>, action: &str, extract: bool) {
+    let state = app.state::<State>();
+    if extract {
+        state
             .extract_pending
             .lock()
             .unwrap()
@@ -308,16 +352,41 @@ fn receive(app: &tauri::AppHandle, paths: Vec<String>, action: &str) {
                 paths,
                 action: action.to_owned(),
             });
-        if show_extract_window(app).is_err() {
-            let state = app.state::<State>();
-            let queued = std::mem::take(&mut *state.extract_pending.lock().unwrap());
-            state.pending.lock().unwrap().extend(queued);
-            let _ = app.emit("open-files", ());
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+    } else {
+        state
+            .compress_pending
+            .lock()
+            .unwrap()
+            .push(OpenRequest {
+                paths,
+                action: action.to_owned(),
+            });
+    }
+    let shown = if extract {
+        show_progress_window(app, "extract", "extract.html", "DalZip 압축 풀기")
+    } else {
+        show_progress_window(app, "compress", "compress.html", "DalZip 압축하기")
+    };
+    if shown.is_err() {
+        let queued = if extract {
+            std::mem::take(&mut *state.extract_pending.lock().unwrap())
+        } else {
+            std::mem::take(&mut *state.compress_pending.lock().unwrap())
+        };
+        state.pending.lock().unwrap().extend(queued);
+        let _ = app.emit("open-files", ());
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.set_focus();
         }
+    }
+}
+fn receive(app: &tauri::AppHandle, paths: Vec<String>, action: &str) {
+    if paths.is_empty() {
+        return;
+    }
+    if matches!(action, "extract-here" | "extract-named" | "compress") {
+        receive_progress(app, paths, action, action != "compress");
         return;
     }
     let state = app.state::<State>();
@@ -351,12 +420,19 @@ pub fn run() {
             cancel_job,
             pending_files,
             take_extract_tasks,
+            take_compress_tasks,
             close_extract_window,
+            close_compress_window,
+            extract_settings::get_extract_settings,
+            extract_settings::set_extract_settings,
+            extract_settings::get_compress_settings,
+            extract_settings::set_compress_settings,
             integration::reveal,
             integration::set_default,
             integration::platform,
             integration::open_folder,
             integration::suggest_output,
+            integration::suggest_unique_output,
             integration::shell_settings
         ])
         .on_window_event(|window, event| {
@@ -369,10 +445,11 @@ pub fn run() {
         })
         .setup(|app| {
             let (paths, action) = parse_open_args(std::env::args().skip(1));
-            let extract_launch =
-                matches!(action, "extract-here" | "extract-named") && !paths.is_empty();
+            let progress_launch = matches!(action, "extract-here" | "extract-named" | "compress")
+                && !paths.is_empty();
             if let Some(window) = app.get_webview_window("main") {
-                if extract_launch {
+                round_window_corners(&window);
+                if progress_launch {
                     let _ = window.hide();
                 } else {
                     let _ = window.show();

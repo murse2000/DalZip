@@ -3,7 +3,8 @@
   "description": "기본 창의 파일 선택 및 로컬 작업 이벤트",
   "windows": [
     "main",
-    "extract"
+    "extract",
+    "compress"
   ],
   "permissions": [
     "core:default",
@@ -11,6 +12,10 @@
     "dialog:allow-save",
     "core:window:allow-set-title",
     "core:window:allow-close",
-    "core:window:allow-destroy"
+    "core:window:allow-destroy",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-is-maximized",
+    "core:window:allow-start-dragging"
   ]
 }

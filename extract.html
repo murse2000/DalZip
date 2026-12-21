@@ -1,1 +1,30 @@
-<!doctype html><html lang="ko"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>DalZip 압축 풀기</title></head><body><div id="app"></div><script type="module" src="/src/extract-window.ts"></script></body></html>
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DalZip 압축 풀기</title>
+</head>
+<body>
+  <div class="ex-window">
+    <header class="ex-titlebar" data-tauri-drag-region>
+      <div class="ex-titlebar-label" data-tauri-drag-region>
+        <img src="/dalzip-icon.png" alt="" draggable="false">
+        <span class="ex-titlebar-app" data-tauri-drag-region>DalZip</span>
+        <span class="ex-titlebar-sep" data-tauri-drag-region></span>
+        <span class="ex-titlebar-page" data-tauri-drag-region>압축 풀기</span>
+      </div>
+      <div class="ex-titlebar-controls">
+        <button type="button" class="ex-win-btn" data-window="minimize" title="최소화" aria-label="최소화">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 8h8"/></svg>
+        </button>
+        <button type="button" class="ex-win-btn close" data-window="close" title="닫기" aria-label="닫기">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>
+        </button>
+      </div>
+    </header>
+    <div id="app"></div>
+  </div>
+  <script type="module" src="/src/extract-window.ts"></script>
+</body>
+</html>

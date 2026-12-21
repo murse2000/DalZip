@@ -4,13 +4,16 @@ import { getVersion } from '@tauri-apps/api/app';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { e, name, stem, bytes, eta } from './format';
 import { requestPassword } from './dialogs';
-import { createIcons, FolderOpen, Archive, Plus, Settings2, ArrowUpRight, ArrowDownToLine, ChevronRight, Search, File, Folder, X, ShieldCheck, Zap, Check, Command, Moon, ArrowLeft, ExternalLink, LockKeyhole, LoaderCircle, Eye, EyeOff, TriangleAlert } from 'lucide';
-const icons = { FolderOpen, Archive, Plus, Settings2, ArrowUpRight, ArrowDownToLine, ChevronRight, Search, File, Folder, X, ShieldCheck, Zap, Check, Command, Moon, ArrowLeft, ExternalLink, LockKeyhole, LoaderCircle, Eye, EyeOff, TriangleAlert };
+import { createIcons, FolderOpen, Archive, Plus, Settings2, ArrowUpRight, ArrowDownToLine, ChevronRight, Search, File, Folder, X, ShieldCheck, Zap, Check, Command, Moon, ArrowLeft, ExternalLink, LockKeyhole, LoaderCircle, Eye, EyeOff, TriangleAlert, Minus, Square, Copy } from 'lucide';
+const icons = { FolderOpen, Archive, Plus, Settings2, ArrowUpRight, ArrowDownToLine, ChevronRight, Search, File, Folder, X, ShieldCheck, Zap, Check, Command, Moon, ArrowLeft, ExternalLink, LockKeyhole, LoaderCircle, Eye, EyeOff, TriangleAlert, Minus, Square, Copy };
 const app = document.querySelector<HTMLDivElement>('#app')!;
 const native = isTauri();
+const appWindow = getCurrentWindow();
+let maximized = false;
 type Entry = { name: string; size: number; compressed: number; directory: boolean; encrypted: boolean };
 type Info = { format: string; sizeKnown: boolean; path: string; entries: Entry[]; totalSize: number; archiveSize: number };
 type Outcome = { warning: string | null; path: string; bytes: number; seconds: number; files: number; parts: number };
@@ -51,6 +54,31 @@ if (!Number.isInteger(limit) || limit < 1 || limit > 2048) limit = 20;
 const icon = (n: string, cls = '') => `<i data-lucide="${n}" class="${cls}"></i>`;
 const command = () => os === 'macos' ? '⌘' : 'Ctrl';
 function drawIcons() { createIcons({ icons, attrs: { 'stroke-width': 1.7 } }); }
+async function syncWindowState() {
+    const value = await appWindow.isMaximized().catch(() => false);
+    if (value === maximized) return;
+    maximized = value;
+    const button = document.querySelector<HTMLElement>('[data-window="maximize"]');
+    if (!button) return;
+    button.title = maximized ? '이전 크기로 복원' : '최대화';
+    button.setAttribute('aria-label', button.title);
+    button.innerHTML = icon(maximized ? 'Copy' : 'Square');
+    drawIcons();
+}
+function titlebar() {
+    const label = { home: '시작하기', archive: '압축 파일', create: '새로 압축하기', settings: '설정' }[page];
+    return `<header class="titlebar" data-tauri-drag-region>
+        <div class="titlebar-brand" data-tauri-drag-region><img src="/dalzip-icon.png" alt="" draggable="false"><span data-tauri-drag-region>DalZip</span></div>
+        <div class="titlebar-crumb" data-tauri-drag-region><span data-tauri-drag-region>${label}</span></div>
+        <div class="titlebar-drag" data-tauri-drag-region></div>
+        <button id="quick-open" class="titlebar-action" title="압축 파일 열기" aria-label="압축 파일 열기">${icon('FolderOpen')}</button>
+        <div class="win-controls">
+            <button type="button" class="win-btn" data-window="minimize" title="최소화" aria-label="최소화">${icon('Minus')}</button>
+            <button type="button" class="win-btn" data-window="maximize" title="${maximized ? '이전 크기로 복원' : '최대화'}" aria-label="${maximized ? '이전 크기로 복원' : '최대화'}">${icon(maximized ? 'Copy' : 'Square')}</button>
+            <button type="button" class="win-btn close" data-window="close" title="닫기" aria-label="닫기">${icon('X')}</button>
+        </div>
+    </header>`;
+}
 function notify(message: string, error = false) {
     clearTimeout(toastTimer); const box = document.querySelector<HTMLElement>('#toast')!;
     box.textContent = message; box.className = `toast visible ${error ? 'error' : ''}`;
@@ -62,8 +90,8 @@ function remember(path: string) {
     localStorage.setItem('dalzip-recent', JSON.stringify(recent));
 }
 function render() {
-    app.innerHTML = `<div class="ambient ambient-one"></div><div class="ambient ambient-two"></div><div class="shell">
-    <aside class="sidebar glass"><a class="brand" href="#" aria-label="DalZip 홈"><img src="/dalzip-icon.png" alt="달베어 ZIP 아이콘"><span>DalZip<small>by dalbear</small></span></a>
+    app.innerHTML = `<div class="app-window">${titlebar()}<div class="shell">
+    <aside class="sidebar"><a class="brand" href="#" aria-label="DalZip 홈"><img src="/dalzip-icon.png" alt="달베어 ZIP 아이콘"><span>DalZip<small>by dalbear</small></span></a>
     <div class="nav-label">WORKSPACE</div><nav>
     <button data-page="home" class="nav ${page === 'home' ? 'active' : ''}">${icon('Archive')}<span>시작하기</span></button>
     <button id="nav-open" class="nav ${page === 'archive' ? 'active' : ''}">${icon('FolderOpen')}<span>압축 파일 열기</span></button>
@@ -71,9 +99,8 @@ function render() {
     <div class="nav-label recent-label">RECENT <span>${recent.length.toString().padStart(2, '0')}</span></div>
     <div class="sidebar-recents">${recent.length ? recent.slice(0, 5).map((r, i) => `<button class="recent-nav" data-recent="${i}" title="${e(r.path)}">${icon('Archive')}<span>${e(r.name)}</span></button>`).join('') : '<p class="muted small">열어 본 압축 파일이<br>여기에 표시됩니다.</p>'}</div>
     <div class="sidebar-bottom"><div class="local-note">${icon('ShieldCheck')}<span>파일은 이 기기에만</span><span class="status-dot"></span></div><button data-page="settings" class="nav ${page === 'settings' ? 'active' : ''}">${icon('Settings2')}<span>설정 및 파일 연결</span></button><div class="signature">DALBEAR SOFTWARE <span>v0.1</span></div></div></aside>
-    <main><header class="topbar"><div class="breadcrumb">DalZip ${icon('ChevronRight')} <span>${{home:'시작하기',archive:'압축 파일',create:'새로 압축하기',settings:'설정'}[page]}</span></div><div class="top-right"><span class="pill">${icon('Moon')} Made for your files</span><button id="quick-open" class="icon-button" title="압축 파일 열기">${icon('FolderOpen')}</button></div></header>
-    <section class="page">${page === 'home' ? home() : page === 'archive' ? archiveView() : page === 'create' ? createView() : settingsView()}</section>
-    <footer><span><b class="status-dot"></b>${native ? '로컬에서 안전하게 처리합니다' : '브라우저 디자인 미리보기'}</span><span>ZIP · 7Z · RAR · TAR <b class="footer-dot">·</b> ${os === 'macos' ? 'Apple Silicon' : 'Windows'}</span></footer></main></div><div id="job"></div><div id="toast" class="toast" role="status" aria-live="polite"></div><div id="drop-overlay">${icon('ArrowDownToLine')}<h2>이곳에 놓아주세요</h2><p>압축 파일은 열고, 다른 파일은 새로 압축합니다.</p></div>`;
+    <main><section class="page">${page === 'home' ? home() : page === 'archive' ? archiveView() : page === 'create' ? createView() : settingsView()}</section>
+    <footer><span><b class="status-dot"></b>${native ? '로컬에서 안전하게 처리합니다' : '브라우저 디자인 미리보기'}</span><span>ZIP · 7Z · RAR · TAR <b class="footer-dot">·</b> ${os === 'macos' ? 'Apple Silicon' : 'Windows'}</span></footer></main></div></div><div id="job"></div><div id="toast" class="toast" role="status" aria-live="polite"></div><div id="drop-overlay">${icon('ArrowDownToLine')}<h2>이곳에 놓아주세요</h2><p>압축 파일은 열고, 다른 파일은 새로 압축합니다.</p></div>`;
     bind(); renderJob(); drawIcons();
 }
 function home() { return `<div class="welcome"><div class="eyebrow"><span></span> LESS WEIGHT. MORE SPACE.</div><h1>가볍게 담고,<br>빠르게 펼치세요<span>.</span></h1><p>복잡한 파일도, 달베어와 함께 간결하게.<br>당신의 파일을 위한 작은 압축 공간.</p><img class="hero-icon" src="/dalzip-icon.png" alt="초승달 곰과 지퍼 폴더"></div>
@@ -293,6 +320,17 @@ async function compress() {
 }
 function bind() {
     document.querySelector('#check-update')?.addEventListener('click', () => { if (ready()) void checkForUpdates?.(true); });
+    document.querySelectorAll<HTMLElement>('[data-window]').forEach(control => control.addEventListener('click', () => {
+        if (!native) return;
+        const action = control.dataset.window;
+        if (action === 'minimize') void appWindow.minimize().catch(() => {});
+        else if (action === 'maximize') { void appWindow.toggleMaximize().then(syncWindowState).catch(() => {}); }
+        else if (action === 'close') void appWindow.close().catch(() => {});
+    }));
+    document.querySelector('.titlebar')?.addEventListener('dblclick', event => {
+        if (!native || (event.target as HTMLElement).closest('button')) return;
+        void appWindow.toggleMaximize().then(syncWindowState).catch(() => {});
+    });
     document.querySelector('.brand')?.addEventListener('click', ev => { ev.preventDefault(); page = 'home'; render(); });
     document.querySelectorAll<HTMLElement>('[data-page]').forEach(el => el.addEventListener('click', () => { page = el.dataset.page as typeof page; render(); }));
     for (const id of ['nav-open','quick-open','open-main','empty-open']) document.getElementById(id)?.addEventListener('click', () => { void chooseArchive(); });
@@ -386,6 +424,8 @@ if (native) {
     void (async () => {
         os = await invoke<string>('platform');
         appVersion = await getVersion();
+        void appWindow.onResized(() => { void syncWindowState(); });
+        await syncWindowState();
         checkForUpdates = initializeUpdater({isBusy: () => busy || loading, setInstalling: value => { updating = value; busy = value; render(); }, notify});
         await listen<string>('job-phase', ev => { jobTitle = ev.payload; progress = null; renderJob(); });
         await listen<Progress>('progress', ev => { progress = ev.payload; renderJob(); });

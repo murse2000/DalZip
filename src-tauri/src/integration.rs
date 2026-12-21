@@ -8,7 +8,14 @@ pub const EXTENSIONS: &[&str] = &[
 ];
 #[tauri::command]
 pub fn suggest_output(sources: Vec<String>, format: String) -> Result<String, String> {
-    if !["zip", "7z", "tar.gz", "tar.zst", "tar.xz", "tar.bz2"].contains(&format.as_str()) {
+    output_path(&sources, &format, false)
+}
+#[tauri::command]
+pub fn suggest_unique_output(sources: Vec<String>, format: String) -> Result<String, String> {
+    output_path(&sources, &format, true)
+}
+fn output_path(sources: &[String], format: &str, unique: bool) -> Result<String, String> {
+    if !["zip", "7z", "tar.gz", "tar.zst", "tar.xz", "tar.bz2"].contains(&format) {
         return Err("지원하지 않는 출력 형식입니다.".into());
     }
     let first = PathBuf::from(sources.first().ok_or("선택 항목이 없습니다.")?)
@@ -21,12 +28,20 @@ pub fn suggest_output(sources: Vec<String>, format: String) -> Result<String, St
     }
     .ok_or("파일 이름이 없습니다.")?
     .to_string_lossy();
-    Ok(first
-        .parent()
-        .ok_or("상위 폴더가 없습니다.")?
-        .join(format!("{stem}.{format}"))
-        .to_string_lossy()
-        .into())
+    let parent = first.parent().ok_or("상위 폴더가 없습니다.")?;
+    if !unique {
+        return Ok(parent
+            .join(format!("{stem}.{format}"))
+            .to_string_lossy()
+            .into());
+    }
+    let mut candidate = parent.join(format!("{stem}.{format}"));
+    let mut index = 2;
+    while candidate.exists() {
+        candidate = parent.join(format!("{stem} ({index}).{format}"));
+        index += 1;
+    }
+    Ok(candidate.to_string_lossy().into())
 }
 #[tauri::command]
 pub fn reveal(path: String) -> Result<(), String> {
@@ -296,5 +311,34 @@ pub fn shell_settings(app: tauri::AppHandle) -> Result<String, String> {
     {
         let _ = app;
         Err("이 운영체제는 지원하지 않습니다.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_output_avoids_existing_archives() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        let source = base.join("report.txt");
+        std::fs::write(&source, b"hello").unwrap();
+        let sources = vec![source.to_string_lossy().into_owned()];
+        let expected = base.join("report.zip");
+        assert_eq!(
+            output_path(&sources, "zip", true).unwrap(),
+            expected.to_string_lossy()
+        );
+        std::fs::write(&expected, b"existing").unwrap();
+        assert_eq!(
+            output_path(&sources, "zip", true).unwrap(),
+            base.join("report (2).zip").to_string_lossy()
+        );
+        std::fs::write(base.join("report (2).zip"), b"existing").unwrap();
+        assert_eq!(
+            output_path(&sources, "zip", true).unwrap(),
+            base.join("report (3).zip").to_string_lossy()
+        );
     }
 }
