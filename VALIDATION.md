@@ -324,3 +324,13 @@ v0.1.3 공개 후 제안한 추가 기능 7가지를 작업 트리에 구현해 
   - 다중 선택(`docs` + `sample.txt`)은 `docs.zip` 하나로 생성되었습니다.
   - 메인 창이 보이는 상태에서 두 번째 인스턴스 `--compress` 실행 시 압축 창이 추가되고, 압축 창을 닫아도 메인 창과 앱은 유지되었습니다.
 - 자동 검증: Vitest 13개, Rust 라이브러리 39개(`unique_output_avoids_existing_archives` 포함) + CLI 1개, `npm run check`(빌드·Clippy 포함) 통과.
+
+## v0.1.7 공개 검증
+
+- 공개 릴리스: https://github.com/murse2000/DalZip/releases/tag/v0.1.7 (Latest, 2026-12-22T00:13:14Z)
+- GitHub Actions run: https://github.com/murse2000/DalZip/actions/runs/50930059023 — `build (macos-15)`·`build (windows-latest)`·`release` 모두 success. macOS/Windows 빌드, 테스트, 서명, Windows 업그레이드 테스트(v0.1.0 → v0.1.7), 릴리스 공개가 모두 성공했습니다. 대상 커밋은 `2e11581b009da9e8bb9c5a023274afbcf7b30c0f`(`chore: release v0.1.7`)입니다.
+- 공개 자산: `DalZip-0.1.7-arm64.dmg`(10,266,432B), `DalZip-0.1.7-arm64.app.tar.gz`(9,650,016B + `.sig`), `DalZip-0.1.7-x64-setup.exe`(6,537,539B + `.sig`), `latest.json`(2,766B), `SHA256SUMS.txt`(553B).
+- 업데이트 피드: https://github.com/murse2000/DalZip/releases/latest/download/latest.json → `version` 0.1.7, `pub_date` 2026-12-22T00:13:09.483Z, `darwin-aarch64`/`windows-x86_64` URL과 minisign 서명(420/416바이트), 릴리스 노트 포함. `latest.json` SHA-256(`bbde14d9...`)이 공개 `SHA256SUMS.txt`와 일치하고 GitHub latest API도 v0.1.7을 반환합니다. `windows-x86_64` 서명은 공개 `.sig` 파일과 일치합니다.
+- Windows 설치 파일 `DalZip-0.1.7-x64-setup.exe`의 SHA-256은 `995d2f730a3b1a841081e7426929a5da9ac566bc293553972c3750e301c54950`로 공개 체크섬과 일치합니다.
+- 배포 후 로컬 Windows 설치본을 v0.1.6에서 v0.1.7로 업그레이드했습니다(설치 프로그램 `/S` 종료 코드 0). `dalzip.exe` 0.1.7, `dalzip-cli.exe --version` 0.1.7, `DalZipShell-0.1.7.dll`과 COM CLSID 3개 등록을 확인했습니다.
+- 설치본에서 우클릭 압축(`--compress`) 진행 창이 320×150·타이틀바 26px로 표시되고, 완료 화면과 `hello.zip` 생성, **닫기** 클릭 후 0.33초 내 정상 종료(코드 0)를 확인했습니다.
