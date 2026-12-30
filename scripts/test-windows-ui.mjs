@@ -33,8 +33,8 @@ const exe = join(temp, 'dalzip.exe');
 let child;
 let endpoint;
 
-async function until(check, description) {
-    const end = Date.now() + 20000;
+async function until(check, description, timeout = 20000) {
+    const end = Date.now() + timeout;
     while (Date.now() < end) {
         assert.equal(child.exitCode, null, 'DalZip이 예기치 않게 종료되었습니다.');
         const result = await check();
@@ -51,13 +51,23 @@ async function pages() {
 
 // Only one outstanding command per socket. Ignore unrequested CDP events.
 async function connect(progress = false) {
+    let diagnostic = '';
     const target = await until(async () => {
-        const targets = await pages().catch(() => []);
+        let targets;
+        try {
+            targets = await pages();
+            diagnostic = 'WebView2 pages: ' + JSON.stringify(targets.map(page => page.url));
+        } catch (error) {
+            diagnostic = 'WebView2 connection: ' + (error.cause?.code ?? error.message);
+            return;
+        }
         return targets.find(({url}) => {
             const {hostname, pathname} = new URL(url);
             return hostname === 'tauri.localhost' && (progress ? pathname === '/progress.html' : ['/', '/index.html'].includes(pathname));
         });
-    }, progress ? '작업 창' : '기본 창');
+    }, progress ? '작업 창' : '기본 창', progress ? 20000 : 60000).catch(error => {
+        throw new Error(diagnostic, {cause: error});
+    });
     const ws = new WebSocket(target.webSocketDebuggerUrl);
     await once(ws, 'open', {signal: AbortSignal.timeout(5000)});
     let id = 0;

@@ -21,5 +21,7 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
       - shell: pwsh
-        run: ./scripts/build-windows-shell.ps1
+        run: |
+          ./scripts/ensure-ci-webview2.ps1
+          ./scripts/build-windows-shell.ps1
       - run: npm run test:smoke
