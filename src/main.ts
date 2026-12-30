@@ -29,7 +29,7 @@ type ShellAction = 'open' | 'compress' | 'compress-options' | 'extract-here' | '
 type BatchSummary = { success: number; failures: { name: string; error: string }[]; cancelled: number };
 let page: 'home' | 'archive' | 'create' | 'settings' = 'home';
 let info: Info | null = null, sources: string[] = [], busy = false, loading = false, os = 'macos';
-let appVersion = '0.1.9', updating = false;
+let appVersion = '0.1.10', updating = false;
 let checkForUpdates: ((manual?: boolean) => Promise<void>) | undefined;
 let jobTitle = '', progress: Progress | null = null, outcome: Outcome | null = null, batchSummary: BatchSummary | null = null;
 let format = 'zip';
