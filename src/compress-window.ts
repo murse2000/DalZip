@@ -69,10 +69,10 @@ function render() {
         const remaining = progress && progress.total > progress.completed && speed > 0
             ? (progress.total - progress.completed) / speed : null;
         const speedText = progress?.elapsed
-            ? `${bytes(speed)}/s · ${progress.elapsed.toFixed(1)}초${remaining !== null ? ` · 남은 시간 ${eta(remaining)}` : ''}`
+            ? `${bytes(speed)}/s${remaining !== null ? ` · 남은 시간 ${eta(remaining)}` : ''}`
             : '';
         root.innerHTML = `<main class="extract-shell" aria-live="polite">
-            <div class="ex-title-row"><span class="ex-spinner"></span><div><h1 title="${e(displayPath(activeName || '압축하기'))}">${e(displayPath(activeName || '압축하기'))}</h1><p>ZIP으로 압축하기</p></div><strong class="ex-percent">${pct.toFixed(0)}%</strong></div>
+            <div class="ex-title-row"><span class="ex-spinner"></span><div><h1 title="${e(displayPath(activeName || '압축하기'))}">${e(displayPath(activeName || '압축하기'))}</h1></div><strong class="ex-percent">${pct.toFixed(0)}%</strong></div>
             <div class="ex-track"><span style="width:${pct}%"></span></div>
             <div class="ex-meta"><span class="ex-file" title="${e(progress?.file || '')}">${e(progress?.file || '준비 중…')}</span><span>${bytes(progress?.completed || 0)}${progress?.total ? ` / ${bytes(progress.total)}` : ''}</span></div>
             <div class="ex-meta muted"><span>${e(speedText)}</span><span>${queue.length ? `대기 ${queue.length}개` : ''}</span></div>
@@ -81,17 +81,15 @@ function render() {
         return;
     }
     if (viewState === 'done' && outcome) {
-        const hint = `${folderOpened ? '압축 파일이 있는 폴더를 열었습니다.' : '폴더 열기를 눌러 결과를 확인하세요.'}${closeCountdown !== null ? ` ${closeCountdown}초 후 자동으로 닫힙니다.` : ''}`;
         root.innerHTML = `<main class="extract-shell" aria-live="polite">
             <div class="ex-title-row"><span class="ex-badge ok">✓</span><div><h1>압축 완료</h1><p title="${e(activeName)}">${e(activeName)}</p></div></div>
-            <p class="ex-summary">${outcome.files.toLocaleString()}개 항목 · ${bytes(outcome.bytes)} · ${outcome.seconds.toFixed(2)}초</p>
+            <p class="ex-summary">${outcome.files.toLocaleString()}개 항목 · ${bytes(outcome.bytes)}</p>
             <p class="ex-path" title="${e(displayPath(outcome.path))}">${e(displayPath(outcome.path))}</p>
-            <p class="ex-hint">${e(hint)}</p>
             <div class="ex-options">
-                <label class="ex-check"><input type="checkbox" id="auto-close" ${autoClose ? 'checked' : ''}> 자동으로 창 닫기 (3초 후)</label>
-                <label class="ex-check"><input type="checkbox" id="open-folder" ${openFolderOnDone ? 'checked' : ''}> 폴더 열기</label>
+                <label class="ex-check"><input type="checkbox" id="auto-close" ${autoClose ? 'checked' : ''}> 자동 닫기 (${closeCountdown ?? 3}초)</label>
+                <label class="ex-check"><input type="checkbox" id="open-folder" ${openFolderOnDone ? 'checked' : ''}> 폴더 자동 열기</label>
             </div>
-            <div class="ex-actions"><button type="button" class="ex-button primary" data-action="open">폴더 열기</button><button type="button" class="ex-button" data-action="close">닫기</button></div>
+            <div class="ex-actions"><button type="button" class="ex-button primary" data-action="open">${folderOpened ? '다시 열기' : '폴더 열기'}</button><button type="button" class="ex-button" data-action="close">닫기</button></div>
         </main>`;
         return;
     }
@@ -103,7 +101,7 @@ function render() {
         </main>`;
         return;
     }
-    root.innerHTML = `<main class="extract-shell" aria-live="polite"><div class="ex-title-row"><span class="ex-spinner"></span><div><h1>압축 준비 중</h1><p>작업을 확인하고 있습니다…</p></div></div></main>`;
+    root.innerHTML = `<main class="extract-shell" aria-live="polite"><div class="ex-title-row"><span class="ex-spinner"></span><div><h1>압축 준비 중</h1></div></div></main>`;
 }
 
 function clearAutoClose() {

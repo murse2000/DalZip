@@ -8,8 +8,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { e, name, stem, bytes, eta } from './format';
 import { requestPassword } from './dialogs';
-import { createIcons, FolderOpen, Archive, Plus, Settings2, ArrowUpRight, ArrowDownToLine, ChevronRight, Search, File, Folder, X, ShieldCheck, Zap, Check, Command, Moon, ArrowLeft, ExternalLink, LockKeyhole, LoaderCircle, Eye, EyeOff, TriangleAlert, Minus, Square, Copy } from 'lucide';
-const icons = { FolderOpen, Archive, Plus, Settings2, ArrowUpRight, ArrowDownToLine, ChevronRight, Search, File, Folder, X, ShieldCheck, Zap, Check, Command, Moon, ArrowLeft, ExternalLink, LockKeyhole, LoaderCircle, Eye, EyeOff, TriangleAlert, Minus, Square, Copy };
+import { createIcons, FolderOpen, Archive, Plus, Settings2, ArrowUpRight, ArrowDownToLine, ChevronRight, Search, File, Folder, X, ShieldCheck, Check, ArrowLeft, LockKeyhole, LoaderCircle, Eye, EyeOff, TriangleAlert, Minus, Square, Copy } from 'lucide';
+const icons = { FolderOpen, Archive, Plus, Settings2, ArrowUpRight, ArrowDownToLine, ChevronRight, Search, File, Folder, X, ShieldCheck, Check, ArrowLeft, LockKeyhole, LoaderCircle, Eye, EyeOff, TriangleAlert, Minus, Square, Copy };
 const app = document.querySelector<HTMLDivElement>('#app')!;
 const native = isTauri();
 const appWindow = getCurrentWindow();
@@ -25,7 +25,7 @@ type ShellAction = 'open' | 'compress' | 'extract-here' | 'extract-named';
 type BatchSummary = { success: number; failures: { name: string; error: string }[] };
 let page: 'home' | 'archive' | 'create' | 'settings' = 'home';
 let info: Info | null = null, sources: string[] = [], busy = false, loading = false, os = 'macos';
-let appVersion = '0.1.7', updating = false;
+let appVersion = '0.1.8', updating = false;
 let checkForUpdates: ((manual?: boolean) => Promise<void>) | undefined;
 let jobTitle = '', progress: Progress | null = null, outcome: Outcome | null = null, batchSummary: BatchSummary | null = null;
 const extensions = ['zip','zipx','7z','rar','tar','gz','tgz','bz2','tbz2','xz','txz','zst'];
@@ -39,7 +39,7 @@ let showPasswords = false;
 let zipCrypto = false;
 let zipZstd = false;
 let encryptHeader = false;
-let splitMb = 0;
+let splitMb = 0, advancedOpen = false;
 let archiveEncoding = 'auto';
 let selectedEntries = new Set<number>();
 let verifyReport: VerifyReport | null = null;
@@ -66,12 +66,15 @@ async function syncWindowState() {
     drawIcons();
 }
 function titlebar() {
-    const label = { home: '시작하기', archive: '압축 파일', create: '새로 압축하기', settings: '설정' }[page];
+    const label = { home: '', archive: '압축 파일', create: '새 압축', settings: '설정' }[page];
     return `<header class="titlebar" data-tauri-drag-region>
-        <div class="titlebar-brand" data-tauri-drag-region><img src="/dalzip-icon.png" alt="" draggable="false"><span data-tauri-drag-region>DalZip</span></div>
-        <div class="titlebar-crumb" data-tauri-drag-region><span data-tauri-drag-region>${label}</span></div>
+        ${page !== 'home' ? `<button data-page="home" class="titlebar-action" title="홈" aria-label="홈">${icon('ArrowLeft')}</button>` : ''}
+        <div class="titlebar-brand" data-tauri-drag-region><img src="/dalzip-icon.png" alt="" draggable="false">DalZip</div>
+        ${label ? `<span class="titlebar-crumb" data-tauri-drag-region>${label}</span>` : ''}
         <div class="titlebar-drag" data-tauri-drag-region></div>
-        <button id="quick-open" class="titlebar-action" title="압축 파일 열기" aria-label="압축 파일 열기">${icon('FolderOpen')}</button>
+        ${page !== 'home' ? `<button id="quick-open" class="titlebar-action" title="압축 파일 열기" aria-label="압축 파일 열기">${icon('FolderOpen')}</button>` : ''}
+        ${page === 'archive' || page === 'settings' ? `<button data-page="create" class="titlebar-action" title="새 압축" aria-label="새 압축">${icon('Plus')}</button>` : ''}
+        ${page !== 'settings' ? `<button data-page="settings" class="titlebar-action" title="설정" aria-label="설정">${icon('Settings2')}</button>` : ''}
         <div class="win-controls">
             <button type="button" class="win-btn" data-window="minimize" title="최소화" aria-label="최소화">${icon('Minus')}</button>
             <button type="button" class="win-btn" data-window="maximize" title="${maximized ? '이전 크기로 복원' : '최대화'}" aria-label="${maximized ? '이전 크기로 복원' : '최대화'}">${icon(maximized ? 'Copy' : 'Square')}</button>
@@ -90,26 +93,29 @@ function remember(path: string) {
     localStorage.setItem('dalzip-recent', JSON.stringify(recent));
 }
 function render() {
-    app.innerHTML = `<div class="app-window">${titlebar()}<div class="shell">
-    <aside class="sidebar"><a class="brand" href="#" aria-label="DalZip 홈"><img src="/dalzip-icon.png" alt="달베어 ZIP 아이콘"><span>DalZip<small>by dalbear</small></span></a>
-    <div class="nav-label">WORKSPACE</div><nav>
-    <button data-page="home" class="nav ${page === 'home' ? 'active' : ''}">${icon('Archive')}<span>시작하기</span></button>
-    <button id="nav-open" class="nav ${page === 'archive' ? 'active' : ''}">${icon('FolderOpen')}<span>압축 파일 열기</span></button>
-    <button data-page="create" class="nav ${page === 'create' ? 'active' : ''}">${icon('Plus')}<span>새로 압축하기</span></button></nav>
-    <div class="nav-label recent-label">RECENT <span>${recent.length.toString().padStart(2, '0')}</span></div>
-    <div class="sidebar-recents">${recent.length ? recent.slice(0, 5).map((r, i) => `<button class="recent-nav" data-recent="${i}" title="${e(r.path)}">${icon('Archive')}<span>${e(r.name)}</span></button>`).join('') : '<p class="muted small">열어 본 압축 파일이<br>여기에 표시됩니다.</p>'}</div>
-    <div class="sidebar-bottom"><div class="local-note">${icon('ShieldCheck')}<span>파일은 이 기기에만</span><span class="status-dot"></span></div><button data-page="settings" class="nav ${page === 'settings' ? 'active' : ''}">${icon('Settings2')}<span>설정 및 파일 연결</span></button><div class="signature">DALBEAR SOFTWARE <span>v0.1</span></div></div></aside>
-    <main><section class="page">${page === 'home' ? home() : page === 'archive' ? archiveView() : page === 'create' ? createView() : settingsView()}</section>
-    <footer><span><b class="status-dot"></b>${native ? '로컬에서 안전하게 처리합니다' : '브라우저 디자인 미리보기'}</span><span>ZIP · 7Z · RAR · TAR <b class="footer-dot">·</b> ${os === 'macos' ? 'Apple Silicon' : 'Windows'}</span></footer></main></div></div><div id="job"></div><div id="toast" class="toast" role="status" aria-live="polite"></div><div id="drop-overlay">${icon('ArrowDownToLine')}<h2>이곳에 놓아주세요</h2><p>압축 파일은 열고, 다른 파일은 새로 압축합니다.</p></div>`;
+    const advanced = document.querySelector<HTMLDetailsElement>('#advanced');
+    if (advanced) advancedOpen = advanced.open;
+    app.innerHTML = `<div class="app-window">${titlebar()}<main class="page ${page}">
+    ${page === 'home' ? home() : page === 'archive' ? archiveView() : page === 'create' ? createView() : settingsView()}
+    </main></div><div id="job"></div><div id="toast" class="toast" role="status" aria-live="polite"></div><div id="drop-overlay">${icon('ArrowDownToLine')}<h2>이곳에 놓아주세요</h2><p>압축 파일은 열고, 다른 파일은 새로 압축합니다.</p></div>`;
     bind(); renderJob(); drawIcons();
 }
-function home() { return `<div class="welcome"><div class="eyebrow"><span></span> LESS WEIGHT. MORE SPACE.</div><h1>가볍게 담고,<br>빠르게 펼치세요<span>.</span></h1><p>복잡한 파일도, 달베어와 함께 간결하게.<br>당신의 파일을 위한 작은 압축 공간.</p><img class="hero-icon" src="/dalzip-icon.png" alt="초승달 곰과 지퍼 폴더"></div>
-    <div class="action-grid"><button class="action-card glass primary-card" id="open-main"><div class="action-symbol">${icon('FolderOpen')}</div><span class="action-shortcut">${command()} O</span><h2>압축 파일 열기</h2><p>다양한 압축 파일을 확인하고 안전하게 꺼내세요.</p><div class="card-bottom"><span>압축 파일 선택</span>${icon('ArrowUpRight')}</div></button>
-    <button class="action-card glass" id="create-main"><div class="action-symbol violet">${icon('Plus')}</div><span class="action-shortcut">${command()} N</span><h2>새로 압축하기</h2><p>ZIP, 7Z, TAR.GZ/ZST/XZ/BZ2로 파일과 폴더를 모아보세요.</p><div class="card-bottom"><span>파일 또는 폴더 선택</span>${icon('ArrowUpRight')}</div></button></div>
-    <div class="drop-hint">${icon('ArrowDownToLine')}<span>파일을 이 창에 끌어다 놓아도 좋아요</span><span class="hint-line"></span><small>DRAG & DROP</small></div>
-    <div class="section-heading"><h3>최근 압축 파일</h3>${recent.length ? '<button id="clear-recent" class="text-button">기록 지우기</button>' : '<span>이 기기의 작업 기록</span>'}</div>
-    <div class="recent-list">${recent.length ? recent.slice(0, 3).map((r, i) => `<button data-recent="${i}" class="recent-row"><div class="file-symbol">${icon('Archive')}</div><div><strong>${e(r.name)}</strong><small>${e(r.path)}</small></div><time>${e(r.date)}</time>${icon('ChevronRight')}</button>`).join('') : `<div class="empty-recent">${icon('Archive')}<div><strong>아직 열어 본 압축 파일이 없어요</strong><p>첫 압축 파일을 열어 작업을 시작하세요.</p></div><button id="empty-open" class="text-button">파일 열기 ${icon('ArrowUpRight')}</button></div>`}</div>
-    <div class="feature-strip"><span>${icon('Zap')} 병렬 압축 해제</span><span>${icon('ShieldCheck')} 파일 무결성 확인</span><span>${icon('LockKeyhole')} 클라우드 전송 없음</span></div>`; }
+function home() {
+    return `<section class="start">
+        <div class="drop-zone">
+            ${icon('ArrowDownToLine')}
+            <h1>파일이나 폴더를 여기에 놓으세요</h1>
+            <div class="actions">
+                <button class="button primary" id="open-main" title="${command()} O">${icon('FolderOpen')} 압축 파일 열기</button>
+                <button class="button" data-page="create" title="${command()} N">${icon('Plus')} 새 압축</button>
+            </div>
+        </div>
+        ${recent.length ? `<div class="section-heading"><h2>최근 파일</h2><button id="clear-recent" class="text-button">기록 지우기</button></div>
+        <div class="recent-list">${recent.map((r, i) => `<button data-recent="${i}" class="recent-row" title="${e(r.path)}">
+            ${icon('Archive')}<span class="truncate">${e(r.name)}</span><time>${e(r.date)}</time>
+        </button>`).join('')}</div>` : ''}
+    </section>`;
+}
 function selectedStats() {
     let size = 0;
     if (info) info.entries.forEach((entry, index) => { if (selectedEntries.has(index) && !entry.directory) size += entry.size; });
@@ -117,13 +123,14 @@ function selectedStats() {
 }
 function archiveView() {
     if (!info) return '<div class="empty-state"><h1>압축 파일을 열어주세요</h1><button id="empty-open" class="button primary">파일 선택</button></div>';
-    const stats = selectedStats();
-    const encoding = info.format === 'ZIP' ? `<label class="encoding">ZIP 이름 <select id="encoding" aria-label="ZIP 파일 이름 인코딩"><option value="auto" ${archiveEncoding === 'auto' ? 'selected' : ''}>자동 감지</option><option value="cp949" ${archiveEncoding === 'cp949' ? 'selected' : ''}>CP949 (한국어)</option><option value="shift_jis" ${archiveEncoding === 'shift_jis' ? 'selected' : ''}>Shift-JIS (일본어)</option></select></label>` : '';
+    const encoding = info.format === 'ZIP' ? `<label class="encoding">인코딩 <select id="encoding" aria-label="ZIP 파일 이름 인코딩"><option value="auto" ${archiveEncoding === 'auto' ? 'selected' : ''}>자동 감지</option><option value="cp949" ${archiveEncoding === 'cp949' ? 'selected' : ''}>CP949 (한국어)</option><option value="shift_jis" ${archiveEncoding === 'shift_jis' ? 'selected' : ''}>Shift-JIS (일본어)</option></select></label>` : '';
     const verdict = verifyReport ? `<div class="verify-result ${verifyReport.ok ? 'ok' : 'bad'}">${icon(verifyReport.ok ? 'Check' : 'TriangleAlert')}<div><strong>${verifyReport.ok ? '무결성 검사 통과' : `무결성 문제 ${verifyReport.issues.length}건 발견`}</strong><small>${e(verifyReport.format)} · ${verifyReport.checkedFiles.toLocaleString()}개 파일 · ${bytes(verifyReport.checkedBytes)}</small>${verifyReport.issues.length ? `<ul>${verifyReport.issues.slice(0, 20).map(issue => `<li><b>${e(issue.name)}</b> ${e(issue.error)}</li>`).join('')}</ul>` : ''}</div></div>` : '';
-    const filteredCount = info.entries.filter(v => v.name.toLocaleLowerCase().includes(query.toLocaleLowerCase())).length;
-    return `<div class="page-heading"><div class="eyebrow">ARCHIVE EXPLORER</div><h1 title="${e(info.path)}">${e(name(info.path))}</h1><p class="truncate">${e(info.path)}</p></div><div class="archive-summary glass"><div><small>항목</small><strong>${info.entries.length.toLocaleString()}<em>개</em></strong></div><div><small>압축 크기</small><strong>${bytes(info.archiveSize)}</strong></div><div><small>해제 후 크기</small><strong>${info.sizeKnown ? bytes(info.totalSize) : '해제 시 계산'}</strong></div><div class="summary-actions"><button id="verify-archive" class="button" ${busy ? 'disabled' : ''}>${icon('ShieldCheck')} 무결성 검사</button><button id="extract" class="button primary" ${busy ? 'disabled' : ''}>${icon('ArrowDownToLine')} 모두 압축 해제</button></div></div>
+    return `<div class="archive-summary"><div class="archive-name">
+        <h1 class="truncate" title="${e(info.path)}">${e(name(info.path))}</h1>
+        <small>${info.entries.length.toLocaleString()}개 · ${bytes(info.archiveSize)}${info.sizeKnown ? ` · 해제 후 ${bytes(info.totalSize)}` : ''}</small>
+    </div><div class="summary-actions"><button id="verify-archive" class="button" ${busy ? 'disabled' : ''}>${icon('ShieldCheck')} 무결성 검사</button><button id="extract" class="button primary" ${busy ? 'disabled' : ''}>${icon('ArrowDownToLine')} 모두 압축 해제</button></div></div>
     ${verdict}
-    <div class="table-toolbar"><label class="search">${icon('Search')}<input id="search" placeholder="이름 또는 경로 검색" value="${e(query)}" aria-label="압축 파일 내부 검색"></label>${encoding}<label class="select-all"><input type="checkbox" id="select-filtered"> 표시 항목 전체 선택</label><span id="entry-count">${filteredCount.toLocaleString()}개 항목</span><span id="selection-summary">${stats.count.toLocaleString()}개 선택 · ${bytes(stats.size)}</span><button id="extract-selected" class="button" ${busy || stats.count === 0 ? 'disabled' : ''}>선택 항목만 해제</button></div><div class="file-table"><div class="table-head"><span>이름 / 경로</span><span>원본 크기</span><span>압축 크기</span></div><div id="entries"></div></div><div class="pagination"><button id="previous" class="text-button">${icon('ArrowLeft')} 이전</button><span id="page-number"></span><button id="next" class="text-button">다음 ${icon('ChevronRight')}</button></div><p class="small muted safety-note">${icon('ShieldCheck')} 체크한 항목만 안전하게 해제할 수 있습니다. 기존 파일은 덮어쓰지 않습니다.</p>`;
+    <div class="table-toolbar"><label class="search">${icon('Search')}<input id="search" placeholder="이름 또는 경로 검색" value="${e(query)}" aria-label="압축 파일 내부 검색"></label>${encoding}<label class="select-all"><input type="checkbox" id="select-filtered"> 전체 선택</label><span id="entry-count"></span><span id="selection-summary"></span><button id="extract-selected" class="button" hidden>선택 파일 풀기</button></div><div class="file-table"><div class="table-head"><span>이름 / 경로</span><span>원본 크기</span><span>압축 크기</span></div><div id="entries"></div></div><div class="pagination"><button id="previous" class="text-button">${icon('ArrowLeft')} 이전</button><span id="page-number"></span><button id="next" class="text-button">다음 ${icon('ChevronRight')}</button></div>`;
 }
 function renderEntries() {
     if (page !== 'archive' || !info) return;
@@ -134,7 +141,8 @@ function renderEntries() {
     const container = document.querySelector('#entries');
     if (!container) return;
     container.innerHTML = visible.map(({ entry: v, index }) => `<div class="file-row"><span title="${e(v.name)}"><input type="checkbox" class="row-check" data-select="${index}" ${selectedEntries.has(index) ? 'checked' : ''} aria-label="${e(v.name)} 선택">${icon(v.directory ? 'Folder' : 'File', v.directory ? 'folder-color' : '')}<b>${e(v.name)}</b>${v.encrypted ? icon('LockKeyhole', 'lock') : ''}</span><span>${v.directory ? '—' : bytes(v.size)}</span><span>${v.directory || !v.compressed ? '—' : bytes(v.compressed)}</span></div>`).join('') || '<div class="no-results">일치하는 항목이 없습니다.</div>';
-    document.querySelector('#entry-count')!.textContent = `${filtered.length.toLocaleString()}개 항목`;
+    document.querySelector('#entry-count')!.textContent = query ? `검색 결과 ${filtered.length.toLocaleString()}개` : '';
+    document.querySelector<HTMLElement>('.pagination')!.hidden = filtered.length <= 150;
     document.querySelector('#page-number')!.textContent = `${Math.floor(offset / 150) + 1} / ${Math.max(1, Math.ceil(filtered.length / 150))}`;
     (document.querySelector('#previous') as HTMLButtonElement).disabled = offset === 0;
     (document.querySelector('#next') as HTMLButtonElement).disabled = offset + 150 >= filtered.length;
@@ -146,7 +154,8 @@ function renderEntries() {
     }
     const stats = selectedStats();
     const summary = document.querySelector('#selection-summary');
-    if (summary) summary.textContent = `${stats.count.toLocaleString()}개 선택 · ${bytes(stats.size)}`;
+    if (summary) summary.textContent = stats.count ? `${stats.count.toLocaleString()}개 선택 · ${bytes(stats.size)}` : '';
+    document.querySelector<HTMLElement>('#extract-selected')!.hidden = !stats.count;
     const extractSelected = document.querySelector<HTMLButtonElement>('#extract-selected');
     if (extractSelected) extractSelected.disabled = busy || stats.count === 0;
     drawIcons();
@@ -177,17 +186,50 @@ function selectFiltered(checked: boolean) {
 function createView() {
     const supportsPassword = format === 'zip' || format === '7z';
     const isZip = format === 'zip';
-    const passwordPlaceholder = supportsPassword ? '비워 두면 암호 없이 압축합니다' : `${format.toUpperCase()} 형식은 암호를 지원하지 않습니다`;
     const splitOptions = [[0, '분할 안 함'], [64, '64 MiB'], [256, '256 MiB'], [1024, '1 GiB']] as const;
-    return `<div class="page-heading"><div class="eyebrow">CREATE AN ARCHIVE</div><h1>하나로 모아, 더 가볍게.</h1><p>압축할 파일과 폴더를 추가하세요.</p></div>
-    <div class="source-actions"><button id="add-files" class="button">${icon('Plus')} 파일 추가</button><button id="add-folder" class="button">${icon('FolderOpen')} 폴더 추가</button><span>${sources.length}개 선택</span></div>
-    <div class="source-list glass">${sources.length ? sources.map((s, i) => `<div class="source-row">${icon('File')}<div><strong>${e(name(s))}</strong><small>${e(s)}</small></div><button data-remove="${i}" class="icon-button" aria-label="${e(name(s))} 제거">${icon('X')}</button></div>`).join('') : `<div class="source-empty">${icon('Archive')}<h3>어떤 파일을 담을까요?</h3><p>위 버튼으로 추가하거나 파일을 끌어다 놓으세요.</p></div>`}</div>
-    <div class="compression-options"><label>압축 형식<select id="format">${createFormats.map(f => `<option value="${f}" ${format === f ? 'selected' : ''}>${f.toUpperCase()}</option>`).join('')}</select></label><label>압축 수준<select id="level"><option value="0" ${level === 0 ? 'selected' : ''}>저장만 · 압축 안 함</option><option value="1" ${level === 1 ? 'selected' : ''}>빠르게 · 속도 우선</option><option value="6" ${level === 6 ? 'selected' : ''}>균형 있게 · 표준 압축</option><option value="9" ${level === 9 ? 'selected' : ''}>작게 · 높은 압축률</option></select></label><label>분할 크기<select id="split-size">${splitOptions.map(([value, label]) => `<option value="${value}" ${splitMb === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label><button id="compress" class="button primary" ${!sources.length || busy ? 'disabled' : ''}>${icon('Archive')} ${format.toUpperCase()}으로 압축</button></div>
-    <div class="password-option"><div class="password-fields"><label>압축 암호 <span>선택</span><span class="password-input"><input id="archive-password" type="${showPasswords ? 'text' : 'password'}" value="${e(createPassword)}" placeholder="${passwordPlaceholder}" autocomplete="new-password" ${supportsPassword ? '' : 'disabled'}><button type="button" id="toggle-passwords" class="icon-button" aria-label="${showPasswords ? '암호 숨기기' : '암호 표시'}" title="${showPasswords ? '암호 숨기기' : '암호 표시'}" ${supportsPassword ? '' : 'disabled'}>${icon(showPasswords ? 'EyeOff' : 'Eye')}</button></span></label><label>비밀번호 확인<input id="archive-password-confirm" type="${showPasswords ? 'text' : 'password'}" value="${e(createPasswordConfirm)}" placeholder="같은 암호를 한 번 더 입력" autocomplete="new-password" ${supportsPassword ? '' : 'disabled'}></label></div><div class="password-info">${isZip ? `<label>ZIP 암호화<select id="zip-crypto"><option value="aes" ${!zipCrypto ? 'selected' : ''}>AES-256 · 권장</option><option value="zipcrypto" ${zipCrypto ? 'selected' : ''}>ZipCrypto · 구형 호환</option></select></label><label>ZIP 압축 방식<select id="zip-compression"><option value="deflate" ${!zipZstd ? 'selected' : ''}>Deflate · 최대 호환</option><option value="zstd" ${zipZstd ? 'selected' : ''}>Zstd · 빠른 압축</option></select></label>` : format === '7z' ? `<label class="option-toggle inline"><input type="checkbox" id="encrypt-header" ${encryptHeader ? 'checked' : ''}> 파일 이름도 암호화</label>` : ''}<p class="small muted">${supportsPassword ? '암호는 파일이나 설정에 저장하지 않습니다.' : `${format.toUpperCase()} 형식은 암호를 설정할 수 없습니다. ZIP 또는 7Z를 선택하세요.`}</p></div></div>
-    <label class="option-toggle"><input type="checkbox" id="trash-after-job" ${trashAfter ? "checked" : ""}> 압축 완료·내용 검증 후 원본을 휴지통으로 이동</label>
-    <div class="info-panel">${icon('ShieldCheck')}<p>완성된 압축 파일만 저장합니다. 분할 크기를 선택하면 .001 볼륨부터 순서대로 저장합니다. 원본 정리를 켜면 해제 검증과 원본 비교를 추가로 진행합니다.</p></div>`;
+    return `<div class="source-actions">
+        <button id="add-files" class="button">${icon('Plus')} 파일 추가</button>
+        <button id="add-folder" class="button">${icon('FolderOpen')} 폴더 추가</button>
+        ${sources.length ? `<span>${sources.length}개</span>` : ''}
+    </div>
+    <div class="source-list">${sources.length ? sources.map((s, i) => `<div class="source-row">${icon('File')}
+        <span class="truncate" title="${e(s)}">${e(name(s))}</span>
+        <button data-remove="${i}" class="icon-button" aria-label="${e(name(s))} 제거">${icon('X')}</button>
+    </div>`).join('') : '<div class="source-empty">파일이나 폴더를 여기에 놓으세요</div>'}</div>
+    <div class="compression-options"><label>압축 형식<select id="format">${createFormats.map(f => `<option value="${f}" ${format === f ? 'selected' : ''}>${f.toUpperCase()}</option>`).join('')}</select></label><label>압축 수준<select id="level"><option value="0" ${level === 0 ? 'selected' : ''}>저장만</option><option value="1" ${level === 1 ? 'selected' : ''}>빠르게</option><option value="6" ${level === 6 ? 'selected' : ''}>표준</option><option value="9" ${level === 9 ? 'selected' : ''}>최대 압축</option></select></label></div>
+    <details id="advanced" ${advancedOpen ? 'open' : ''}>
+        <summary>${supportsPassword ? '암호 및 분할 설정' : '분할 설정'}<span id="advanced-state"></span></summary>
+        <div class="compression-options"><label>분할 크기<select id="split-size">${splitOptions.map(([value, label]) => `<option value="${value}" ${splitMb === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label></div>
+        ${supportsPassword ? `<div class="password-option"><div class="password-fields"><label>압축 암호<span class="password-input"><input id="archive-password" type="${showPasswords ? 'text' : 'password'}" value="${e(createPassword)}" placeholder="선택 사항" autocomplete="new-password"><button type="button" id="toggle-passwords" class="icon-button" aria-label="${showPasswords ? '암호 숨기기' : '암호 표시'}" title="${showPasswords ? '암호 숨기기' : '암호 표시'}">${icon(showPasswords ? 'EyeOff' : 'Eye')}</button></span></label><label>암호 확인<input id="archive-password-confirm" type="${showPasswords ? 'text' : 'password'}" value="${e(createPasswordConfirm)}" placeholder="같은 암호를 한 번 더 입력" autocomplete="new-password"></label></div><div class="password-info">${isZip ? `<label>ZIP 암호화<select id="zip-crypto"><option value="aes" ${!zipCrypto ? 'selected' : ''}>AES-256 · 권장</option><option value="zipcrypto" ${zipCrypto ? 'selected' : ''}>ZipCrypto · 구형 호환</option></select></label><label>ZIP 압축 방식<select id="zip-compression"><option value="deflate" ${!zipZstd ? 'selected' : ''}>Deflate · 최대 호환</option><option value="zstd" ${zipZstd ? 'selected' : ''}>Zstd · 빠른 압축</option></select></label>` : format === '7z' ? `<label class="option-toggle inline"><input type="checkbox" id="encrypt-header" ${encryptHeader ? 'checked' : ''}> 파일 이름도 암호화</label>` : ''}</div></div>` : ''}
+    </details>
+    <div class="setting-row">
+        <label class="option-toggle"><input type="checkbox" id="trash-after-job" ${trashAfter ? 'checked' : ''}> 압축 검증 후 원본을 휴지통으로 이동</label>
+        <button id="compress" class="button primary" ${!sources.length || busy ? 'disabled' : ''}>압축하기</button>
+    </div>`;
 }
-function settingsView() { return `<div class="page-heading"><div class="eyebrow">PREFERENCES</div><h1>나에게 맞는 작은 설정.</h1><p>파일 연결과 안전한 압축 해제를 관리하세요.</p></div><div class="settings-card glass"><div class="setting-title">${icon('Archive')}<div><h3>기본 압축 프로그램</h3><p>선택한 형식의 파일을 더블클릭하면 DalZip으로 열도록 설정합니다.</p></div></div><div class="association-row"><div class="extension">연결</div><div><strong>압축 파일 확장자</strong><p>사용할 확장자를 선택하세요.</p></div><button id="set-default" class="button primary">${os === 'macos' ? '기본 앱으로 설정' : 'Windows 설정에서 연결'} ${icon('ExternalLink')}</button></div><div class="extensions">${extensions.map(ext => `<label><input type="checkbox" name="association" value="${ext}" checked> .${ext}</label>`).join("")}</div><p class="small muted">${os === 'macos' ? '응용 프로그램 폴더에 DalZip을 설치한 뒤 설정하세요. Finder → 정보 가져오기 → 다음으로 열기에서도 변경할 수 있습니다.' : '설치 시 압축 파일 연결 후보로 등록합니다. 최종 기본 앱 선택은 Windows 설정에서 사용자가 직접 진행합니다.'}</p></div><div class="settings-card glass"><div class="setting-title">${icon('ShieldCheck')}<div><h3>압축 해제 안전 한도</h3><p>알려진 크기는 시작 전에, 스트림 형식은 해제 중에도 한도를 검사합니다.</p></div></div><label class="limit-label">최대 해제 크기 <input id="limit" type="number" min="1" max="2048" value="${limit}"> GiB <button id="save-limit" class="button">저장</button></label><p class="small muted">1~2048 GiB · 압축 파일당 최대 100,000개 항목 · 심볼릭 링크와 위험 경로 차단</p></div><div class="settings-card glass"><div class="setting-title">${icon('Settings2')}<div><h3>작업 완료 후</h3><p>파일 정리 방식을 선택하세요.</p></div></div><label class="option-toggle"><input id="open-after" type="checkbox" ${openAfter ? 'checked' : ''}> 압축 해제 후 결과 폴더 열기</label><label class="option-toggle"><input id="trash-after" type="checkbox" ${trashAfter ? 'checked' : ''}> 압축 완료·내용 검증 후 원본을 휴지통으로 이동</label><p class="small muted">‘압축 해제 후 결과 폴더 열기’를 끄면 압축을 푼 결과를 DalZip 화면에만 표시합니다. 원본 정리는 기본적으로 꺼져 있습니다. 검증에 실패하면 원본을 보존합니다.</p></div><div class="settings-card glass"><div class="setting-title">${icon('FolderOpen')}<div><h3>우클릭 메뉴</h3><p>선택 항목에 ‘대표 항목명.zip으로 압축하기’를, 압축 파일에는 ‘현재 폴더에 압축 풀기’와 ‘파일이름 압축 풀기’ 메뉴를 표시합니다.</p></div></div><button id="shell-settings" class="button" style="margin-top:18px">${os === 'macos' ? 'Finder 확장 등록 및 설정 열기' : '탐색기 확장 등록'}</button><p class="small muted" style="margin-top:12px">${os === 'macos' ? '시스템 설정 → 일반 → 로그인 항목 및 확장 프로그램 → Finder에서 DalZip을 켜세요.' : 'Windows 11에서는 우클릭 → 추가 옵션 표시에서 메뉴를 확인하세요.'}</p></div><div class="settings-card glass"><div class="setting-title">${icon("ArrowDownToLine")}<div><h3>앱 업데이트</h3><p>새 버전을 알리고, 동의한 경우에만 다운로드·설치합니다.</p></div></div><button id="check-update" class="button" style="margin-top:18px">업데이트 확인</button></div><div class="about"><img src="/dalzip-icon.png" alt="DalZip"><div><strong>DalZip <span>${e(appVersion)}</span></strong><p>by dalbear · 당신의 파일을 위한 압축 공간</p><small>열기: ZIP · 7Z · RAR · TAR · GZ · BZ2 · XZ · ZST / 생성: ZIP · 7Z · TAR.GZ/ZST/XZ/BZ2</small></div></div>`; }
+function showAdvancedState() {
+    const summary = document.querySelector('#advanced-state');
+    if (summary) summary.textContent = [
+        (format === 'zip' || format === '7z') && createPassword && '암호 설정됨',
+        splitMb && `${splitMb} MiB 분할`,
+        format === 'zip' && zipZstd && 'Zstd',
+    ].filter(Boolean).join(' · ');
+}
+function settingsView() {
+    return `<section class="preferences">
+        <label class="option-toggle"><input id="open-after" type="checkbox" ${openAfter ? 'checked' : ''}> 압축 해제 후 결과 폴더 열기</label>
+        <label class="option-toggle"><input id="trash-after" type="checkbox" ${trashAfter ? 'checked' : ''}> 압축 검증 후 원본을 휴지통으로 이동</label>
+        <div class="setting-row"><label for="limit">최대 해제 크기</label>
+            <input id="limit" type="number" min="1" max="2048" value="${limit}"> GiB <button id="save-limit" class="button">저장</button>
+        </div>
+        <details><summary>파일 연결</summary>
+            <div class="extensions">${extensions.map(ext => `<label><input type="checkbox" name="association" value="${ext}" checked> .${ext}</label>`).join('')}</div>
+            <button id="set-default" class="button primary">${os === 'macos' ? '기본 앱으로 설정' : 'Windows 설정에서 연결'}</button>
+        </details>
+        <div class="setting-row">우클릭 메뉴<button id="shell-settings" class="button">${os === 'macos' ? 'Finder 확장 설정' : '탐색기 확장 등록'}</button></div>
+        <div class="setting-row">DalZip ${e(appVersion)}<button id="check-update" class="button">업데이트 확인</button></div>
+    </section>`;
+}
 function renderJob() {
     const box = document.querySelector('#job')!;
     if (updating) { box.innerHTML = ''; return; }
@@ -195,13 +237,13 @@ function renderJob() {
     const pct = progress?.total ? Math.min(100, progress.completed / progress.total * 100) : 0;
     const speed = progress && progress.elapsed > 0 ? progress.completed / progress.elapsed : 0;
     const remaining = progress && progress.total > progress.completed && speed > 0 ? (progress.total - progress.completed) / speed : null;
-    const speedLabel = progress?.elapsed ? `${bytes(speed)}/s · ${progress.elapsed.toFixed(1)}초${remaining !== null ? ` · 남은 시간 ${eta(remaining)}` : ''}` : '준비 중';
+    const speedLabel = progress?.elapsed ? `${bytes(speed)}/s${remaining !== null ? ` · 남은 시간 ${eta(remaining)}` : ''}` : '준비 중';
     const completed = !!outcome || (!!batchSummary && batchSummary.success > 0);
     const heading = loading ? '압축 파일을 읽고 있습니다' : busy ? jobTitle : completed ? '작업을 완료했습니다' : '작업을 완료하지 못했습니다';
     const headingIcon = busy || loading ? icon('LoaderCircle', 'spinning') : completed ? icon('Check', 'success') : icon('TriangleAlert', 'failed');
     const result = outcome
-        ? `<p class="job-file">${e(outcome.path)}</p><div class="job-bottom"><span>${outcome.files}개 · ${bytes(outcome.bytes)} · ${outcome.seconds.toFixed(2)}초${outcome.parts > 1 ? ` · ${outcome.parts}개 볼륨` : ''}</span><button id="reveal-result" class="text-button">폴더에서 보기 ${icon('ArrowUpRight')}</button></div>`
-        : batchSummary ? '<p class="job-file">성공한 파일이 없습니다.</p>' : '<p class="small muted">ZIP의 파일 목록을 확인하고 있습니다.</p>';
+        ? `<p class="job-file">${e(outcome.path)}</p><div class="job-bottom"><span>${outcome.files}개 · ${bytes(outcome.bytes)}${outcome.parts > 1 ? ` · ${outcome.parts}개 볼륨` : ''}</span><button id="reveal-result" class="text-button">폴더에서 보기 ${icon('ArrowUpRight')}</button></div>`
+        : batchSummary ? '<p class="job-file">성공한 파일이 없습니다.</p>' : '';
     const batch = batchSummary && (batchSummary.success + batchSummary.failures.length > 1)
         ? `<div class="job-batch"><span>성공 ${batchSummary.success}개 · 실패 ${batchSummary.failures.length}개</span>${batchSummary.failures.map(f => `<p class="batch-error">${icon('X')}<b>${e(f.name)}</b><em>${e(f.error)}</em></p>`).join('')}</div>`
         : '';
@@ -312,13 +354,22 @@ async function compress() {
     if (!sources.length || busy || !ready()) return;
     const supportsPassword = format === 'zip' || format === '7z';
     const password = supportsPassword ? (createPassword || null) : null;
-    if (password && createPassword !== createPasswordConfirm) { notify('두 비밀번호가 일치하지 않습니다.', true); return; }
+    if (password && createPassword !== createPasswordConfirm) {
+        const details = document.querySelector<HTMLDetailsElement>('#advanced');
+        if (details) details.open = true;
+        notify('두 암호가 일치하지 않습니다.', true); return;
+    }
     const options = { zipCrypto: format === 'zip' && zipCrypto, zipZstd: format === 'zip' && zipZstd, encryptHeader: format === '7z' && encryptHeader, splitSize: splitMb ? splitMb * 1024 * 1024 : null };
     if (await runCompress(sources, format, password, options)) {
         createPassword = ''; createPasswordConfirm = ''; showPasswords = false; zipCrypto = false; zipZstd = false; encryptHeader = false; splitMb = 0; render();
     }
 }
 function bind() {
+    const advanced = document.querySelector<HTMLDetailsElement>('#advanced');
+    if (advanced) {
+        advanced.oninput = showAdvancedState;
+        showAdvancedState();
+    }
     document.querySelector('#check-update')?.addEventListener('click', () => { if (ready()) void checkForUpdates?.(true); });
     document.querySelectorAll<HTMLElement>('[data-window]').forEach(control => control.addEventListener('click', () => {
         if (!native) return;
@@ -331,10 +382,8 @@ function bind() {
         if (!native || (event.target as HTMLElement).closest('button')) return;
         void appWindow.toggleMaximize().then(syncWindowState).catch(() => {});
     });
-    document.querySelector('.brand')?.addEventListener('click', ev => { ev.preventDefault(); page = 'home'; render(); });
     document.querySelectorAll<HTMLElement>('[data-page]').forEach(el => el.addEventListener('click', () => { page = el.dataset.page as typeof page; render(); }));
-    for (const id of ['nav-open','quick-open','open-main','empty-open']) document.getElementById(id)?.addEventListener('click', () => { void chooseArchive(); });
-    document.querySelector('#create-main')?.addEventListener('click', () => { page = 'create'; render(); });
+    for (const id of ['quick-open','open-main','empty-open']) document.getElementById(id)?.addEventListener('click', () => { void chooseArchive(); });
     document.querySelectorAll<HTMLElement>('[data-recent]').forEach(el => el.addEventListener('click', () => { void loadArchive(recent[Number(el.dataset.recent)].path); }));
     document.querySelector('#clear-recent')?.addEventListener('click', () => { recent = []; localStorage.removeItem('dalzip-recent'); render(); });
     document.querySelector('#add-files')?.addEventListener('click', () => { void addSources(false); });
@@ -345,8 +394,8 @@ function bind() {
     document.querySelector('#archive-password-confirm')?.addEventListener('input', ev => { createPasswordConfirm = (ev.target as HTMLInputElement).value; });
     document.querySelector('#toggle-passwords')?.addEventListener('click', () => { showPasswords = !showPasswords; render(); });
     document.querySelector('#zip-crypto')?.addEventListener('change', ev => { zipCrypto = (ev.target as HTMLSelectElement).value === 'zipcrypto'; });
-    document.querySelector('#zip-compression')?.addEventListener('change', ev => { zipZstd = (ev.target as HTMLSelectElement).value === 'zstd'; });
-    document.querySelector('#split-size')?.addEventListener('change', ev => { splitMb = Number((ev.target as HTMLSelectElement).value) || 0; });
+    document.querySelector('#zip-compression')?.addEventListener('change', ev => { zipZstd = (ev.target as HTMLSelectElement).value === 'zstd'; showAdvancedState(); });
+    document.querySelector('#split-size')?.addEventListener('change', ev => { splitMb = Number((ev.target as HTMLSelectElement).value) || 0; showAdvancedState(); });
     document.querySelector('#encrypt-header')?.addEventListener('change', ev => { encryptHeader = (ev.target as HTMLInputElement).checked; });
     document.querySelector('#compress')?.addEventListener('click', () => { void compress(); });
     document.querySelector('#extract')?.addEventListener('click', () => { void extract(false); });
