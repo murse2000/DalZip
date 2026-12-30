@@ -1,5 +1,10 @@
 import './style.css';
+import './archive.css';
+import { ArchiveList, columns, compressionRatio, type Entry, type SortKey } from './archive-list';
+import { archiveDrop, archiveFilters, archiveLike, extensions } from './archive-drop';
 import { initializeUpdater } from './updater';
+import { initializePreferences, preferenceControls, preferences } from './preferences';
+import { createFormats } from './compression';
 import { getVersion } from '@tauri-apps/api/app';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -14,24 +19,19 @@ const app = document.querySelector<HTMLDivElement>('#app')!;
 const native = isTauri();
 const appWindow = getCurrentWindow();
 let maximized = false;
-type Entry = { name: string; size: number; compressed: number; directory: boolean; encrypted: boolean };
 type Info = { format: string; sizeKnown: boolean; path: string; entries: Entry[]; totalSize: number; archiveSize: number };
 type Outcome = { warning: string | null; path: string; bytes: number; seconds: number; files: number; parts: number };
 type VerifyIssue = { name: string; error: string };
 type VerifyReport = { path: string; format: string; checkedFiles: number; checkedBytes: number; ok: boolean; issues: VerifyIssue[] };
 type Progress = { completed: number; total: number; elapsed: number; file: string };
 type Recent = { path: string; name: string; date: string };
-type ShellAction = 'open' | 'compress' | 'extract-here' | 'extract-named';
-type BatchSummary = { success: number; failures: { name: string; error: string }[] };
+type ShellAction = 'open' | 'compress' | 'compress-options' | 'extract-here' | 'extract-named';
+type BatchSummary = { success: number; failures: { name: string; error: string }[]; cancelled: number };
 let page: 'home' | 'archive' | 'create' | 'settings' = 'home';
 let info: Info | null = null, sources: string[] = [], busy = false, loading = false, os = 'macos';
 let appVersion = '0.1.8', updating = false;
 let checkForUpdates: ((manual?: boolean) => Promise<void>) | undefined;
 let jobTitle = '', progress: Progress | null = null, outcome: Outcome | null = null, batchSummary: BatchSummary | null = null;
-const extensions = ['zip','zipx','7z','rar','tar','gz','tgz','bz2','tbz2','xz','txz','zst'];
-const archiveFilters = [...extensions, '001'];
-const archiveLike = (path: string) => archiveFilters.includes(path.split('.').pop()!.toLowerCase()) || /\.\d{3}$/i.test(path);
-const createFormats = ['zip', '7z', 'tar.gz', 'tar.zst', 'tar.xz', 'tar.bz2'];
 let format = 'zip';
 let createPassword = '';
 let createPasswordConfirm = '';
@@ -41,10 +41,12 @@ let zipZstd = false;
 let encryptHeader = false;
 let splitMb = 0, advancedOpen = false;
 let archiveEncoding = 'auto';
-let selectedEntries = new Set<number>();
+const selectedEntries = new Set<number>();
+let listing = new ArchiveList([]);
+const lastDestinationKey = 'dalzip-last-extract-folder';
+const pageSize = 150;
 let verifyReport: VerifyReport | null = null;
 let archivePassword: string | null = null;
-let openAfter = localStorage.getItem('dalzip-open-after') !== 'false';
 let trashAfter = localStorage.getItem('dalzip-trash-after') === 'true';
 let query = '', offset = 0, level = 1, toastTimer: ReturnType<typeof setTimeout>;
 let recent: Recent[] = [];
@@ -97,7 +99,10 @@ function render() {
     if (advanced) advancedOpen = advanced.open;
     app.innerHTML = `<div class="app-window">${titlebar()}<main class="page ${page}">
     ${page === 'home' ? home() : page === 'archive' ? archiveView() : page === 'create' ? createView() : settingsView()}
-    </main></div><div id="job"></div><div id="toast" class="toast" role="status" aria-live="polite"></div><div id="drop-overlay">${icon('ArrowDownToLine')}<h2>이곳에 놓아주세요</h2><p>압축 파일은 열고, 다른 파일은 새로 압축합니다.</p></div>`;
+    </main></div><div id="job"></div><div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <div id="drop-overlay">${icon('ArrowDownToLine')}<h2>이곳에 놓아주세요</h2><p></p>
+        <div id="drop-extract" hidden><strong>바로 압축 풀기</strong><span>원본 옆에 압축 파일 이름으로 새 폴더를 만듭니다.</span></div>
+    </div>`;
     bind(); renderJob(); drawIcons();
 }
 function home() {
@@ -118,7 +123,10 @@ function home() {
 }
 function selectedStats() {
     let size = 0;
-    if (info) info.entries.forEach((entry, index) => { if (selectedEntries.has(index) && !entry.directory) size += entry.size; });
+    if (info) for (const index of selectedEntries) {
+        const entry = info.entries[index];
+        if (!entry.directory) size += entry.size;
+    }
     return { count: selectedEntries.size, size };
 }
 function archiveView() {
@@ -130,25 +138,49 @@ function archiveView() {
         <small>${info.entries.length.toLocaleString()}개 · ${bytes(info.archiveSize)}${info.sizeKnown ? ` · 해제 후 ${bytes(info.totalSize)}` : ''}</small>
     </div><div class="summary-actions"><button id="verify-archive" class="button" ${busy ? 'disabled' : ''}>${icon('ShieldCheck')} 무결성 검사</button><button id="extract" class="button primary" ${busy ? 'disabled' : ''}>${icon('ArrowDownToLine')} 모두 압축 해제</button></div></div>
     ${verdict}
-    <div class="table-toolbar"><label class="search">${icon('Search')}<input id="search" placeholder="이름 또는 경로 검색" value="${e(query)}" aria-label="압축 파일 내부 검색"></label>${encoding}<label class="select-all"><input type="checkbox" id="select-filtered"> 전체 선택</label><span id="entry-count"></span><span id="selection-summary"></span><button id="extract-selected" class="button" hidden>선택 파일 풀기</button></div><div class="file-table"><div class="table-head"><span>이름 / 경로</span><span>원본 크기</span><span>압축 크기</span></div><div id="entries"></div></div><div class="pagination"><button id="previous" class="text-button">${icon('ArrowLeft')} 이전</button><span id="page-number"></span><button id="next" class="text-button">다음 ${icon('ChevronRight')}</button></div>`;
+    <div class="table-toolbar"><label class="search">${icon('Search')}<input id="search" placeholder="이름 또는 경로 검색" value="${e(query)}" aria-label="압축 파일 내부 검색"></label>${encoding}<label class="select-all"><input type="checkbox" id="select-filtered"> 전체 선택</label><span id="entry-count"></span><span id="selection-summary"></span><button id="extract-selected" class="button" hidden>선택 파일 풀기</button></div>
+    <div class="file-table" role="table" aria-label="압축 파일 내용">
+        <div class="table-head" role="row">${columns.map(([key, label]) => `<span role="columnheader"><button data-sort="${key}" title="${label} 정렬${key === 'ratio' ? ' · 원본 대비 절약된 용량 비율' : ''}">${label}</button></span>`).join('')}</div>
+        <div id="entries" role="rowgroup"></div>
+    </div>
+    <div class="pagination"><button id="previous" class="text-button">${icon('ArrowLeft')} 이전</button><span id="page-number"></span><button id="next" class="text-button">다음 ${icon('ChevronRight')}</button></div>`;
+}
+function showEntryPage(start: number) {
+    offset = Math.max(0, start);
+    renderEntries();
+    document.querySelector('.archive')!.scrollTop = 0;
 }
 function renderEntries() {
     if (page !== 'archive' || !info) return;
-    const needle = query.toLocaleLowerCase();
-    const filtered = info.entries.map((entry, index) => ({ entry, index })).filter(({ entry }) => entry.name.toLocaleLowerCase().includes(needle));
+    const { entries, sizeKnown } = info;
+    const filtered = listing.matching(query);
     if (offset >= filtered.length) offset = 0;
-    const visible = filtered.slice(offset, offset + 150);
+    const visible = filtered.slice(offset, offset + pageSize);
     const container = document.querySelector('#entries');
     if (!container) return;
-    container.innerHTML = visible.map(({ entry: v, index }) => `<div class="file-row"><span title="${e(v.name)}"><input type="checkbox" class="row-check" data-select="${index}" ${selectedEntries.has(index) ? 'checked' : ''} aria-label="${e(v.name)} 선택">${icon(v.directory ? 'Folder' : 'File', v.directory ? 'folder-color' : '')}<b>${e(v.name)}</b>${v.encrypted ? icon('LockKeyhole', 'lock') : ''}</span><span>${v.directory ? '—' : bytes(v.size)}</span><span>${v.directory || !v.compressed ? '—' : bytes(v.compressed)}</span></div>`).join('') || '<div class="no-results">일치하는 항목이 없습니다.</div>';
+    document.querySelectorAll<HTMLElement>('[data-sort]').forEach(button => {
+        const heading = button.parentElement!;
+        if (button.dataset.sort === listing.key) heading.setAttribute('aria-sort', listing.descending ? 'descending' : 'ascending');
+        else heading.removeAttribute('aria-sort');
+    });
+    container.innerHTML = visible.map(index => {
+        const v = entries[index], ratio = compressionRatio(v);
+        return `<div class="file-row" role="row">
+            <span role="cell" title="${e(v.name)}"><input type="checkbox" class="row-check" data-select="${index}" ${selectedEntries.has(index) ? 'checked' : ''} aria-label="${e(v.name)} 선택">${icon(v.directory ? 'Folder' : 'File', v.directory ? 'folder-color' : '')}<b>${e(v.name)}</b>${v.encrypted ? icon('LockKeyhole', 'lock') : ''}</span>
+            <span role="cell">${v.directory || !sizeKnown ? '—' : bytes(v.size)}</span>
+            <span role="cell">${v.directory || !v.compressed ? '—' : bytes(v.compressed)}</span>
+            <span role="cell">${ratio === null ? '—' : `${ratio.toFixed(1)}%`}</span>
+        </div>`;
+    }).join('') || '<div class="no-results">일치하는 항목이 없습니다.</div>';
     document.querySelector('#entry-count')!.textContent = query ? `검색 결과 ${filtered.length.toLocaleString()}개` : '';
-    document.querySelector<HTMLElement>('.pagination')!.hidden = filtered.length <= 150;
-    document.querySelector('#page-number')!.textContent = `${Math.floor(offset / 150) + 1} / ${Math.max(1, Math.ceil(filtered.length / 150))}`;
+    document.querySelector<HTMLElement>('.pagination')!.hidden = filtered.length <= pageSize;
+    document.querySelector('#page-number')!.textContent = `${Math.floor(offset / pageSize) + 1} / ${Math.max(1, Math.ceil(filtered.length / pageSize))}`;
     (document.querySelector('#previous') as HTMLButtonElement).disabled = offset === 0;
-    (document.querySelector('#next') as HTMLButtonElement).disabled = offset + 150 >= filtered.length;
+    (document.querySelector('#next') as HTMLButtonElement).disabled = offset + pageSize >= filtered.length;
     const master = document.querySelector<HTMLInputElement>('#select-filtered');
     if (master) {
-        const selectedInFilter = filtered.filter(({ index }) => selectedEntries.has(index)).length;
+        const selectedInFilter = filtered.reduce((count, index) => count + Number(selectedEntries.has(index)), 0);
+        master.disabled = filtered.length === 0;
         master.checked = filtered.length > 0 && selectedInFilter === filtered.length;
         master.indeterminate = selectedInFilter > 0 && !master.checked;
     }
@@ -165,9 +197,9 @@ function selectEntry(index: number, checked: boolean) {
     const entry = info.entries[index];
     if (!entry) return;
     if (entry.directory) {
-        const prefix = entry.name.endsWith('/') ? entry.name : `${entry.name}/`;
+        const prefix = entry.name.replaceAll('\\', '/').replace(/\/?$/, '/');
         info.entries.forEach((item, i) => {
-            if (i === index || item.name.startsWith(prefix)) {
+            if (i === index || item.name.replaceAll('\\', '/').startsWith(prefix)) {
                 if (checked) selectedEntries.add(i); else selectedEntries.delete(i);
             }
         });
@@ -176,11 +208,9 @@ function selectEntry(index: number, checked: boolean) {
 }
 function selectFiltered(checked: boolean) {
     if (!info) return;
-    const needle = query.toLocaleLowerCase();
-    info.entries.forEach((entry, index) => {
-        if (!entry.name.toLocaleLowerCase().includes(needle)) return;
+    for (const index of listing.matching(query)) {
         if (checked) selectedEntries.add(index); else selectedEntries.delete(index);
-    });
+    }
     renderEntries();
 }
 function createView() {
@@ -217,7 +247,7 @@ function showAdvancedState() {
 }
 function settingsView() {
     return `<section class="preferences">
-        <label class="option-toggle"><input id="open-after" type="checkbox" ${openAfter ? 'checked' : ''}> 압축 해제 후 결과 폴더 열기</label>
+        ${preferenceControls()}
         <label class="option-toggle"><input id="trash-after" type="checkbox" ${trashAfter ? 'checked' : ''}> 압축 검증 후 원본을 휴지통으로 이동</label>
         <div class="setting-row"><label for="limit">최대 해제 크기</label>
             <input id="limit" type="number" min="1" max="2048" value="${limit}"> GiB <button id="save-limit" class="button">저장</button>
@@ -239,13 +269,13 @@ function renderJob() {
     const remaining = progress && progress.total > progress.completed && speed > 0 ? (progress.total - progress.completed) / speed : null;
     const speedLabel = progress?.elapsed ? `${bytes(speed)}/s${remaining !== null ? ` · 남은 시간 ${eta(remaining)}` : ''}` : '준비 중';
     const completed = !!outcome || (!!batchSummary && batchSummary.success > 0);
-    const heading = loading ? '압축 파일을 읽고 있습니다' : busy ? jobTitle : completed ? '작업을 완료했습니다' : '작업을 완료하지 못했습니다';
-    const headingIcon = busy || loading ? icon('LoaderCircle', 'spinning') : completed ? icon('Check', 'success') : icon('TriangleAlert', 'failed');
+    const heading = loading ? '압축 파일을 읽고 있습니다' : busy ? jobTitle : batchSummary?.cancelled ? '작업을 취소했습니다' : completed ? '작업을 완료했습니다' : '작업을 완료하지 못했습니다';
+    const headingIcon = busy || loading ? icon('LoaderCircle', 'spinning') : completed && !batchSummary?.cancelled && !batchSummary?.failures.length ? icon('Check', 'success') : icon('TriangleAlert', 'failed');
     const result = outcome
         ? `<p class="job-file">${e(outcome.path)}</p><div class="job-bottom"><span>${outcome.files}개 · ${bytes(outcome.bytes)}${outcome.parts > 1 ? ` · ${outcome.parts}개 볼륨` : ''}</span><button id="reveal-result" class="text-button">폴더에서 보기 ${icon('ArrowUpRight')}</button></div>`
         : batchSummary ? '<p class="job-file">성공한 파일이 없습니다.</p>' : '';
-    const batch = batchSummary && (batchSummary.success + batchSummary.failures.length > 1)
-        ? `<div class="job-batch"><span>성공 ${batchSummary.success}개 · 실패 ${batchSummary.failures.length}개</span>${batchSummary.failures.map(f => `<p class="batch-error">${icon('X')}<b>${e(f.name)}</b><em>${e(f.error)}</em></p>`).join('')}</div>`
+    const batch = batchSummary
+        ? `<div class="job-batch"><span>성공 ${batchSummary.success}개 · 실패 ${batchSummary.failures.length}개${batchSummary.cancelled ? ` · 취소 ${batchSummary.cancelled}개` : ''}</span>${batchSummary.failures.map(f => `<p class="batch-error">${icon('X')}<b>${e(f.name)}</b><em>${e(f.error)}</em></p>`).join('')}</div>`
         : '';
     const verifyJob = busy && jobTitle === '무결성 검사 중';
     box.innerHTML = `<div class="job-panel glass" role="status" aria-live="polite"><div class="job-heading">${headingIcon}<strong>${heading}</strong>${(outcome || batchSummary) && !busy ? `<button id="dismiss-job" class="icon-button" aria-label="완료 알림 닫기">${icon('X')}</button>` : ''}</div>${busy ? `<div class="progress-track"><span style="width:${pct}%"></span></div><div class="progress-meta"><span>${bytes(progress?.completed || 0)} / ${progress?.total ? bytes(progress.total) : '준비 중'}</span><strong>${pct.toFixed(0)}%</strong></div><p class="job-file">${e(verifyJob ? '체크섬과 데이터를 검사하고 있습니다…' : (progress?.file || '파일을 확인하고 있습니다…'))}</p><div class="job-bottom"><span>${speedLabel}</span>${verifyJob ? '' : '<button id="cancel" class="text-button">작업 취소</button>'}</div>` : `${result}${batch}`}</div>`;
@@ -257,7 +287,12 @@ function renderJob() {
 async function loadArchive(path: string, password: string | null = null, encoding = 'auto') {
     if (busy || loading || !ready()) return;
     loading = true; outcome = null; batchSummary = null; renderJob();
-    try { info = await invoke<Info>('inspect_archive', {path, password, limitGib:limit, encoding}); archivePassword = password; archiveEncoding = encoding; selectedEntries.clear(); verifyReport = null; query = ''; offset = 0; page = 'archive'; remember(path); }
+    try {
+        info = await invoke<Info>('inspect_archive', {path, password, limitGib:limit, encoding});
+        listing = new ArchiveList(info.entries);
+        archivePassword = password; archiveEncoding = encoding; selectedEntries.clear(); verifyReport = null;
+        query = ''; offset = 0; page = 'archive'; remember(path);
+    }
     catch (error) {
         loading = false; renderJob();
         const message = String(error);
@@ -282,18 +317,21 @@ async function runJob(title: string, commandName: string, args: Record<string, u
     catch (error) { busy = false; render(); throw error; }
     busy = false; render();
     if (outcome?.warning) notify(outcome.warning, true);
-    if (commandName === 'extract_archive' && openAfter && outcome && args.openResult !== false) await invoke('open_folder', {path:outcome.path}).catch(error => notify(String(error), true));
+    if (commandName === 'extract_archive' && preferences.mainOpenFolder && outcome && args.openResult !== false) await invoke('open_folder', {path:outcome.path}).catch(error => notify(String(error), true));
     return outcome;
 }
 async function extract(selectedOnly = false) {
-    if (!info || busy || !ready()) return;
+    if (!info || busy || loading || !ready()) return;
     const selection = selectedOnly ? [...selectedEntries].sort((a, b) => a - b) : undefined;
     if (selectedOnly && !selection?.length) { notify('압축을 풀 항목을 먼저 선택하세요.', true); return; }
     let password: string | null = archivePassword;
     if (password === null && info.entries.some(v => v.encrypted)) { password = await requestPassword(); if (password === null) return; }
     let destination: string;
     try {
-        const selected = await open({directory:true, multiple:false, title:'압축을 해제할 상위 폴더 선택'});
+        const selected = await open({
+            directory: true, multiple: false, title: '압축을 해제할 상위 폴더 선택',
+            defaultPath: localStorage.getItem(lastDestinationKey) || undefined,
+        });
         if (typeof selected !== 'string') return;
         destination = selected;
     } catch (error) { notify(String(error), true); return; }
@@ -301,7 +339,11 @@ async function extract(selectedOnly = false) {
     for (;;) {
         try {
             const result = await runJob(title, 'extract_archive', {path:info.path, destination, password, limitGib:limit, encoding: archiveEncoding, selection});
-            if (result && selectedOnly) { selectedEntries.clear(); render(); }
+            if (result) {
+                if (selectedOnly) { selectedEntries.clear(); render(); }
+                try { localStorage.setItem(lastDestinationKey, destination); }
+                catch { notify('최근 해제 폴더를 저장하지 못했습니다.', true); }
+            }
             return;
         } catch (error) {
             const message = String(error);
@@ -385,7 +427,9 @@ function bind() {
     document.querySelectorAll<HTMLElement>('[data-page]').forEach(el => el.addEventListener('click', () => { page = el.dataset.page as typeof page; render(); }));
     for (const id of ['quick-open','open-main','empty-open']) document.getElementById(id)?.addEventListener('click', () => { void chooseArchive(); });
     document.querySelectorAll<HTMLElement>('[data-recent]').forEach(el => el.addEventListener('click', () => { void loadArchive(recent[Number(el.dataset.recent)].path); }));
-    document.querySelector('#clear-recent')?.addEventListener('click', () => { recent = []; localStorage.removeItem('dalzip-recent'); render(); });
+    document.querySelector('#clear-recent')?.addEventListener('click', () => {
+        recent = []; localStorage.removeItem('dalzip-recent'); localStorage.removeItem(lastDestinationKey); render();
+    });
     document.querySelector('#add-files')?.addEventListener('click', () => { void addSources(false); });
     document.querySelector('#add-folder')?.addEventListener('click', () => { void addSources(true); });
     document.querySelectorAll<HTMLElement>('[data-remove]').forEach(el => el.addEventListener('click', () => { if (busy) return; sources.splice(Number(el.dataset.remove), 1); render(); }));
@@ -404,21 +448,24 @@ function bind() {
     document.querySelector('#encoding')?.addEventListener('change', ev => { if (!info) return; archiveEncoding = (ev.target as HTMLSelectElement).value; void loadArchive(info.path, archivePassword, archiveEncoding); });
     document.querySelector('#entries')?.addEventListener('change', ev => { const target = ev.target as HTMLInputElement; if (target.dataset.select !== undefined) selectEntry(Number(target.dataset.select), target.checked); });
     document.querySelector('#select-filtered')?.addEventListener('change', ev => { selectFiltered((ev.target as HTMLInputElement).checked); });
+    document.querySelectorAll<HTMLElement>('[data-sort]').forEach(button => button.addEventListener('click', () => {
+        listing.sortBy(button.dataset.sort as SortKey);
+        showEntryPage(0);
+    }));
     document.querySelector('#search')?.addEventListener('input', ev => { query = (ev.target as HTMLInputElement).value; offset = 0; renderEntries(); });
-    document.querySelector('#previous')?.addEventListener('click', () => { offset = Math.max(0, offset - 150); renderEntries(); });
-    document.querySelector('#next')?.addEventListener('click', () => { offset += 150; renderEntries(); });
+    document.querySelector('#previous')?.addEventListener('click', () => showEntryPage(offset - pageSize));
+    document.querySelector('#next')?.addEventListener('click', () => showEntryPage(offset + pageSize));
     document.querySelector('#set-default')?.addEventListener('click', async () => { if (!ready()) return; try { notify(await invoke<string>('set_default', {extensions:Array.from(document.querySelectorAll<HTMLInputElement>('input[name=association]:checked')).map(v => v.value)})); } catch (error) { notify(String(error), true); } });
     document.querySelector('#save-limit')?.addEventListener('click', () => { const value = Number((document.querySelector('#limit') as HTMLInputElement).value); if (!Number.isInteger(value) || value < 1 || value > 2048) { notify('1~2048 사이의 정수를 입력하세요.', true); return; } limit = value; localStorage.setItem('dalzip-limit', String(limit)); notify('해제 크기 한도를 저장했습니다.'); });
     document.querySelector('#format')?.addEventListener('change', ev => { format = (ev.target as HTMLSelectElement).value; render(); });
-    document.querySelector('#open-after')?.addEventListener('change', ev => { openAfter = (ev.target as HTMLInputElement).checked; localStorage.setItem('dalzip-open-after', String(openAfter)); });
     for (const id of ['trash-after','trash-after-job']) document.getElementById(id)?.addEventListener('change', ev => { trashAfter = (ev.target as HTMLInputElement).checked; localStorage.setItem('dalzip-trash-after', String(trashAfter)); });
     document.querySelector('#shell-settings')?.addEventListener('click', async () => { if (!ready()) return; try { notify(await invoke<string>('shell_settings')); } catch (error) { notify(String(error), true); } });
     renderEntries();
 }
 async function extractFiles(paths: string[], layout: 'here' | 'named') {
     if (!ready()) return;
-    const summary: BatchSummary = { success: 0, failures: [] };
-    let lastSuccessPath: string | null = null;
+    const summary: BatchSummary = { success: 0, failures: [], cancelled: 0 };
+    let lastSuccess: Outcome | null = null;
     let cancelled = false;
     for (const path of paths) {
         let password: string | null = null;
@@ -426,7 +473,7 @@ async function extractFiles(paths: string[], layout: 'here' | 'named') {
             try {
                 const title = layout === 'here' ? '현재 폴더에 압축 풀기' : `${stem(name(path))} 압축 풀기`;
                 const result = await runJob(title, 'extract_archive', { path, password, limitGib: limit, layout, openResult: false });
-                if (result) { summary.success += 1; lastSuccessPath = result.path; }
+                if (result) { summary.success += 1; lastSuccess = result; }
                 else cancelled = true;
                 break;
             } catch (error) {
@@ -437,18 +484,21 @@ async function extractFiles(paths: string[], layout: 'here' | 'named') {
                     password = value;
                     continue;
                 }
-                summary.failures.push({ name: name(path), error: message });
+                if (message.includes('작업을 취소했습니다')) cancelled = true;
+                else summary.failures.push({ name: name(path), error: message });
+                if (paths.length === 1) notify(message, true);
                 break;
             }
         }
         if (cancelled) break;
-        if (paths.length > 1) { batchSummary = { success: summary.success, failures: [...summary.failures] }; renderJob(); }
     }
     if (paths.length > 1) {
-        batchSummary = { success: summary.success, failures: [...summary.failures] };
+        summary.cancelled = paths.length - summary.success - summary.failures.length;
+        outcome = lastSuccess;
+        batchSummary = summary;
         renderJob();
     }
-    if (openAfter && lastSuccessPath) await invoke('open_folder', { path: lastSuccessPath }).catch(error => notify(String(error), true));
+    if (preferences.mainOpenFolder && lastSuccess) await invoke('open_folder', { path: lastSuccess.path }).catch(error => notify(String(error), true));
 }
 async function handlePaths(paths: string[], action: ShellAction = 'open') {
     if (!paths.length) return;
@@ -457,10 +507,8 @@ async function handlePaths(paths: string[], action: ShellAction = 'open') {
         await extractFiles(paths, action === 'extract-here' ? 'here' : 'named');
         return;
     }
-    if (action === 'compress') {
-        if (!ready()) return;
-        sources = [...new Set(paths)]; format = 'zip';
-        await runCompress(sources, 'zip');
+    if (action === 'compress' || action === 'compress-options') {
+        sources = [...new Set(paths)]; format = 'zip'; page = 'create'; render();
         return;
     }
     if (paths.length === 1 && archiveLike(paths[0])) await loadArchive(paths[0]);
@@ -469,8 +517,10 @@ async function handlePaths(paths: string[], action: ShellAction = 'open') {
 async function receivePending() { const requests = await invoke<{paths:string[];action:string}[]>('pending_files'); for (const request of requests) await handlePaths(request.paths, request.action as ShellAction); }
 document.addEventListener('keydown', ev => { if (!(ev.metaKey || ev.ctrlKey)) return; if (ev.key.toLowerCase() === 'o') { ev.preventDefault(); void chooseArchive(); } else if (ev.key.toLowerCase() === 'n') { ev.preventDefault(); page = 'create'; render(); } });
 render();
+const preferencesReady = initializePreferences(() => {}, message => notify(message, true));
 if (native) {
     void (async () => {
+        await preferencesReady;
         os = await invoke<string>('platform');
         appVersion = await getVersion();
         void appWindow.onResized(() => { void syncWindowState(); });
@@ -480,7 +530,13 @@ if (native) {
         await listen<Progress>('progress', ev => { progress = ev.payload; renderJob(); });
         await listen('exit-blocked', () => notify('작업을 취소하거나 완료한 뒤 앱을 종료해주세요.'));
         await listen('open-files', async () => { await receivePending(); });
-        await getCurrentWebview().onDragDropEvent(ev => { const overlay = document.querySelector('#drop-overlay')!; if (ev.payload.type === 'over' || ev.payload.type === 'enter') overlay.classList.add('visible'); else { overlay.classList.remove('visible'); if (ev.payload.type === 'drop') void handlePaths(ev.payload.paths); } });
+        await getCurrentWebview().onDragDropEvent(({ payload }) => {
+            const blocked = busy || loading || updating || !!document.querySelector('dialog[open]');
+            const action = archiveDrop(payload, blocked);
+            if (payload.type !== 'drop') return;
+            if (action) void handlePaths(payload.paths, action);
+            else notify('진행 중인 작업을 마친 뒤 다시 놓아주세요.');
+        });
         render(); await receivePending();
         void checkForUpdates();
         setInterval(() => { void checkForUpdates?.(); }, 6 * 60 * 60 * 1000);

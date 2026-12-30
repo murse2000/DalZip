@@ -15,6 +15,11 @@ static const CLSID CLSID_DalZipExtract = {0x627ed496,0x2f22,0x459e,{0xa0,0xec,0x
 static const CLSID CLSID_DalZipExtractTo = {0x627ed496,0x2f22,0x459e,{0xa0,0xec,0xd2,0x45,0x9e,0x46,0xc1,0x93}};
 static std::atomic<long> objects{0};
 enum class Action { Compress, ExtractHere, ExtractTo };
+static const wchar_t* action_flag(Action action, bool shift) {
+    if (action == Action::ExtractHere) return L"--extract";
+    if (action == Action::ExtractTo) return L"--extract-to";
+    return shift ? L"--compress-options" : L"--compress";
+}
 static std::wstring executable() {
     wchar_t buffer[32768]; DWORD bytes = sizeof(buffer);
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\DalZip", L"Executable", RRF_RT_REG_SZ, nullptr, buffer, &bytes) != ERROR_SUCCESS) return {};
@@ -90,7 +95,7 @@ public:
     HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray*, LPWSTR* text) override {
         const wchar_t* tip = action == Action::ExtractHere ? L"압축 파일을 현재 폴더에 바로 풉니다"
             : action == Action::ExtractTo ? L"압축 파일 이름의 새 폴더에 풉니다"
-            : L"선택한 파일과 폴더를 DalZip으로 압축합니다";
+            : L"바로 ZIP으로 압축합니다. Shift를 누른 채 선택하면 압축 옵션이 열립니다.";
         return SHStrDupW(tip, text);
     }
     HRESULT STDMETHODCALLTYPE GetCanonicalName(GUID* id) override {
@@ -108,8 +113,8 @@ public:
         std::vector<std::wstring> selected; HRESULT hr = paths(items, selected); if (FAILED(hr)) return hr;
         if (action != Action::Compress && !archives(selected)) return E_INVALIDARG;
         auto exe = executable(); if (exe.empty()) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
-        const wchar_t* flag = action == Action::ExtractHere ? L" --extract" : action == Action::ExtractTo ? L" --extract-to" : L" --compress";
-        std::wstring line = quote(exe) + flag;
+        const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        std::wstring line = quote(exe) + L" " + action_flag(action, shift);
         for (const auto& path : selected) line += L" " + quote(path);
         if (line.size() >= 32767) return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
         STARTUPINFOW startup{}; startup.cb = sizeof(startup); PROCESS_INFORMATION process{};

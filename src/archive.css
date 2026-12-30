@@ -1,0 +1,44 @@
+.file-table { overflow: clip }
+.file-table .table-head, .file-table .file-row {
+    grid-template-columns: minmax(0, 1fr) 8em 8em 6em;
+    font-variant-numeric: tabular-nums;
+}
+.file-table .table-head {
+    position: sticky;
+    top: 0;
+    background: var(--panel-2);
+    padding-block: 0;
+    z-index: 1;
+}
+.table-head button {
+    width: 100%;
+    padding: .85em 0;
+    text-align: inherit;
+    white-space: nowrap;
+}
+.table-head [aria-sort] button, .table-head button:hover { color: var(--accent) }
+.table-head button::after { display: inline-block; content: ""; width: 1.2em; text-align: right }
+.table-head [aria-sort="ascending"] button::after { content: "↑" }
+.table-head [aria-sort="descending"] button::after { content: "↓" }
+.file-row > span:not(:first-child) { white-space: nowrap }
+.job-batch { max-height: 45vh; overflow: auto }
+#drop-overlay:has(#drop-extract:not([hidden])) { padding-bottom: 20vh }
+#drop-extract {
+    position: absolute;
+    inset: auto 6% 6%;
+    min-height: 24%;
+    display: grid;
+    place-content: center;
+    gap: 8px;
+    text-align: center;
+    color: var(--text-2);
+    border: 2px dashed var(--line-strong);
+    border-radius: 16px;
+    background: var(--panel);
+}
+#drop-extract strong { font-size: 1.35em; color: var(--accent) }
+#drop-extract.active {
+    border-color: var(--accent);
+    border-style: solid;
+    background: var(--accent-soft);
+}

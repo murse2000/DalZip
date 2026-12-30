@@ -11,7 +11,8 @@
     "app:build": "tauri build",
     "test": "npm run test:ui && cargo test --manifest-path src-tauri/Cargo.toml",
     "check": "npm run build && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
-    "test:ui": "vitest run"
+    "test:ui": "vitest run",
+    "test:smoke": "node scripts/test-windows-ui.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.11.0",

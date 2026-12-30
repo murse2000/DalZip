@@ -11,6 +11,7 @@
     "dialog:allow-open",
     "dialog:allow-save",
     "core:window:allow-set-title",
+    "core:window:allow-set-size",
     "core:window:allow-close",
     "core:window:allow-destroy",
     "core:window:allow-minimize",

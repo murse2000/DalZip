@@ -31,7 +31,9 @@ final class DalZipFinderSync: FIFinderSync {
         return menu
     }
 
-    @objc func compress(_ sender: Any?) { sendSelection(action: "compress") }
+    @objc func compress(_ sender: Any?) {
+        sendSelection(action: "compress", mode: NSEvent.modifierFlags.contains(.shift) ? "options" : nil)
+    }
     @objc func extractHere(_ sender: Any?) { sendSelection(action: "extract", mode: "here") }
     @objc func extractTo(_ sender: Any?) { sendSelection(action: "extract", mode: "named") }
 

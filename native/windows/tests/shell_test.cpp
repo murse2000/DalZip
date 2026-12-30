@@ -19,6 +19,14 @@ int main() {
     check(L"PHOTO.JPG", L"PHOTO");
     check(L".tar.gz", L".tar");
     check(L"plain", L"plain");
+    for (const bool shift : {false, true}) {
+        if (std::wstring(action_flag(Action::Compress, shift)) != (shift ? L"--compress-options" : L"--compress")
+            || std::wstring(action_flag(Action::ExtractHere, shift)) != L"--extract"
+            || std::wstring(action_flag(Action::ExtractTo, shift)) != L"--extract-to") {
+            ++failures;
+            std::wcerr << L"FAIL command flags, shift=" << shift << L"\n";
+        }
+    }
     if (quote(L"C:\\a b") != L"\"C:\\a b\"") {
         ++failures;
         std::wcerr << L"FAIL quote simple path\n";

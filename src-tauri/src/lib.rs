@@ -1,7 +1,7 @@
 pub mod archive;
-mod extract_settings;
 pub mod formats;
 mod integration;
+mod preferences;
 mod rar;
 mod split;
 mod updater;
@@ -244,32 +244,29 @@ fn pending_files(state: tauri::State<'_, State>) -> Vec<OpenRequest> {
     std::mem::take(&mut *state.pending.lock().unwrap())
 }
 #[tauri::command]
-fn take_extract_tasks(state: tauri::State<'_, State>) -> Vec<OpenRequest> {
-    std::mem::take(&mut *state.extract_pending.lock().unwrap())
+fn take_progress_tasks(window: tauri::Window, state: tauri::State<'_, State>) -> Vec<OpenRequest> {
+    let pending = match window.label() {
+        "extract" => &state.extract_pending,
+        "compress" => &state.compress_pending,
+        _ => return Vec::new(),
+    };
+    std::mem::take(&mut *pending.lock().unwrap())
 }
 #[tauri::command]
-fn take_compress_tasks(state: tauri::State<'_, State>) -> Vec<OpenRequest> {
-    std::mem::take(&mut *state.compress_pending.lock().unwrap())
-}
-fn close_progress_window(app: &tauri::AppHandle, label: &str) {
+fn close_progress_window(app: tauri::AppHandle, window: tauri::Window) {
+    let other = match window.label() {
+        "extract" => "compress",
+        "compress" => "extract",
+        _ => return,
+    };
     let main_visible = app
         .get_webview_window("main")
         .and_then(|window| window.is_visible().ok())
         .unwrap_or(false);
-    if let Some(window) = app.get_webview_window(label) {
-        let _ = window.destroy();
-    }
-    if !main_visible {
+    let _ = window.destroy();
+    if !main_visible && app.get_webview_window(other).is_none() {
         app.exit(0);
     }
-}
-#[tauri::command]
-fn close_extract_window(app: tauri::AppHandle) {
-    close_progress_window(&app, "extract");
-}
-#[tauri::command]
-fn close_compress_window(app: tauri::AppHandle) {
-    close_progress_window(&app, "compress");
 }
 fn parse_open_args(args: impl IntoIterator<Item = String>) -> (Vec<String>, &'static str) {
     let mut paths = Vec::new();
@@ -277,6 +274,7 @@ fn parse_open_args(args: impl IntoIterator<Item = String>) -> (Vec<String>, &'st
     for arg in args {
         match arg.as_str() {
             "--compress" => action = "compress",
+            "--compress-options" => action = "compress-options",
             "--extract" => action = "extract-here",
             "--extract-to" => action = "extract-named",
             _ => paths.push(arg),
@@ -313,20 +311,15 @@ fn round_window_corners(window: &tauri::WebviewWindow) {
 #[cfg(not(target_os = "windows"))]
 fn round_window_corners(_window: &tauri::WebviewWindow) {}
 
-fn show_progress_window(
-    app: &tauri::AppHandle,
-    label: &str,
-    page: &str,
-    title: &str,
-) -> Result<(), String> {
+fn show_progress_window(app: &tauri::AppHandle, label: &str, title: &str) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(label) {
         window.show().map_err(|e| e.to_string())?;
         let _ = window.unminimize();
         let _ = window.set_focus();
     } else {
-        let window = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
+        let window = WebviewWindowBuilder::new(app, label, WebviewUrl::App("progress.html".into()))
             .title(title)
-            .inner_size(320.0, 150.0)
+            .inner_size(360.0, 208.0)
             .resizable(false)
             .maximizable(false)
             .minimizable(true)
@@ -343,36 +336,17 @@ fn show_progress_window(
 }
 fn receive_progress(app: &tauri::AppHandle, paths: Vec<String>, action: &str, extract: bool) {
     let state = app.state::<State>();
-    if extract {
-        state
-            .extract_pending
-            .lock()
-            .unwrap()
-            .push(OpenRequest {
-                paths,
-                action: action.to_owned(),
-            });
+    let (pending, label, title) = if extract {
+        (&state.extract_pending, "extract", "DalZip 압축 풀기")
     } else {
-        state
-            .compress_pending
-            .lock()
-            .unwrap()
-            .push(OpenRequest {
-                paths,
-                action: action.to_owned(),
-            });
-    }
-    let shown = if extract {
-        show_progress_window(app, "extract", "extract.html", "DalZip 압축 풀기")
-    } else {
-        show_progress_window(app, "compress", "compress.html", "DalZip 압축하기")
+        (&state.compress_pending, "compress", "DalZip 압축하기")
     };
-    if shown.is_err() {
-        let queued = if extract {
-            std::mem::take(&mut *state.extract_pending.lock().unwrap())
-        } else {
-            std::mem::take(&mut *state.compress_pending.lock().unwrap())
-        };
+    pending.lock().unwrap().push(OpenRequest {
+        paths,
+        action: action.to_owned(),
+    });
+    if show_progress_window(app, label, title).is_err() {
+        let queued = std::mem::take(&mut *pending.lock().unwrap());
         state.pending.lock().unwrap().extend(queued);
         let _ = app.emit("open-files", ());
         if let Some(window) = app.get_webview_window("main") {
@@ -381,12 +355,18 @@ fn receive_progress(app: &tauri::AppHandle, paths: Vec<String>, action: &str, ex
         }
     }
 }
+fn is_progress_action(action: &str) -> bool {
+    matches!(
+        action,
+        "extract-here" | "extract-named" | "compress" | "compress-options"
+    )
+}
 fn receive(app: &tauri::AppHandle, paths: Vec<String>, action: &str) {
     if paths.is_empty() {
         return;
     }
-    if matches!(action, "extract-here" | "extract-named" | "compress") {
-        receive_progress(app, paths, action, action != "compress");
+    if is_progress_action(action) {
+        receive_progress(app, paths, action, action.starts_with("extract-"));
         return;
     }
     let state = app.state::<State>();
@@ -403,10 +383,22 @@ fn receive(app: &tauri::AppHandle, paths: Vec<String>, action: &str) {
 pub fn run() {
     tauri::Builder::default()
         .manage(State::default())
+        .manage(preferences::Store::default())
         .manage(updater::PendingUpdate::default())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             let (paths, action) = parse_open_args(args.into_iter().skip(1));
+            // On Windows the callback runs inside WM_COPYDATA, sometimes in the
+            // middle of a redraw. Post a fresh event before creating WebView2.
+            #[cfg(target_os = "windows")]
+            {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let handle = app.clone();
+                    let _ = app.run_on_main_thread(move || receive(&handle, paths, action));
+                });
+            }
+            #[cfg(not(target_os = "windows"))]
             receive(app, paths, action);
         }))
         .plugin(tauri_plugin_dialog::init())
@@ -419,14 +411,10 @@ pub fn run() {
             create_archive,
             cancel_job,
             pending_files,
-            take_extract_tasks,
-            take_compress_tasks,
-            close_extract_window,
-            close_compress_window,
-            extract_settings::get_extract_settings,
-            extract_settings::set_extract_settings,
-            extract_settings::get_compress_settings,
-            extract_settings::set_compress_settings,
+            take_progress_tasks,
+            close_progress_window,
+            preferences::get_preferences,
+            preferences::set_preference,
             integration::reveal,
             integration::set_default,
             integration::platform,
@@ -445,8 +433,7 @@ pub fn run() {
         })
         .setup(|app| {
             let (paths, action) = parse_open_args(std::env::args().skip(1));
-            let progress_launch = matches!(action, "extract-here" | "extract-named" | "compress")
-                && !paths.is_empty();
+            let progress_launch = is_progress_action(action) && !paths.is_empty();
             if let Some(window) = app.get_webview_window("main") {
                 round_window_corners(&window);
                 if progress_launch {
@@ -478,6 +465,7 @@ pub fn run() {
                             }
                         }
                         let action = match url.host_str() {
+                            Some("compress") if mode == "options" => Some("compress-options"),
                             Some("compress") => Some("compress"),
                             Some("extract") => Some(if mode == "here" {
                                 "extract-here"
@@ -548,6 +536,11 @@ mod tests {
             parse_open_args(args(&["--compress", "C:\\a.txt"])),
             (args(&["C:\\a.txt"]), "compress")
         );
+        let (paths, action) =
+            parse_open_args(args(&["--compress-options", "C:\\a.txt", "C:\\b.txt"]));
+        assert_eq!(paths, args(&["C:\\a.txt", "C:\\b.txt"]));
+        assert_eq!(action, "compress-options");
+        assert!(is_progress_action(action));
         assert_eq!(
             parse_open_args(args(&["C:\\a.zip"])),
             (args(&["C:\\a.zip"]), "open")

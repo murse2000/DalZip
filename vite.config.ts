@@ -6,8 +6,7 @@ export default defineConfig({
         rollupOptions: {
             input: {
                 main: resolve('index.html'),
-                extract: resolve('extract.html'),
-                compress: resolve('compress.html'),
+                progress: resolve('progress.html'),
             },
         },
     },
