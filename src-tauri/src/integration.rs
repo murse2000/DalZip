@@ -178,15 +178,64 @@ pub fn set_default(extensions: Vec<String>) -> Result<String, String> {
             "DalZip",
             "Software\\DalZip\\Capabilities",
         )?;
-        std::process::Command::new("explorer.exe")
-            .arg("ms-settings:defaultapps?registeredAppUser=DalZip")
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        Ok("Windows 설정에서 선택한 확장자의 기본 앱을 DalZip으로 지정하세요.".into())
+        use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+        // SHCNE_ASSOCCHANGED has no item arguments. Refresh cached associations
+        // before Settings looks up our per-user RegisteredApplications entry.
+        unsafe {
+            SHChangeNotify(
+                SHCNE_ASSOCCHANGED as i32,
+                SHCNF_IDLIST,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+        }
+        open_default_app_settings(launch_settings_uri)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     Err("이 운영체제는 지원하지 않습니다.".into())
 }
+
+#[cfg(any(target_os = "windows", test))]
+fn open_default_app_settings(
+    mut launch: impl FnMut(&str) -> std::io::Result<()>,
+) -> Result<String, String> {
+    if launch("ms-settings:defaultapps?registeredAppUser=DalZip").is_ok() {
+        return Ok("Windows 설정에서 선택한 확장자의 기본 앱을 DalZip으로 지정하세요.".into());
+    }
+    launch("ms-settings:defaultapps").map_err(|error| {
+        format!("Windows 설정을 열지 못했습니다. 설정 → 앱 → 기본 앱에서 DalZip을 검색하세요. ({error})")
+    })?;
+    Ok("기본 앱 목록에서 DalZip을 검색한 뒤 연결할 확장자를 선택하세요.".into())
+}
+
+#[cfg(target_os = "windows")]
+fn launch_settings_uri(uri: &str) -> std::io::Result<()> {
+    use windows_sys::{
+        core::w,
+        Win32::UI::{
+            Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    };
+
+    // Pass the URI to its protocol handler. Explorer's path parser can open
+    // Documents instead, even when the explorer.exe process starts successfully.
+    let target: Vec<u16> = uri.encode_utf16().chain([0]).collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+        lpVerb: w!("open"),
+        lpFile: target.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    // Both strings are NUL-terminated and live through this synchronous call.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn registry(path: &str, name: &str, value: &str) -> Result<(), String> {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
@@ -317,6 +366,40 @@ pub fn shell_settings(app: tauri::AppHandle) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_settings_targets_the_registered_user_app_first() {
+        let mut calls = Vec::new();
+        open_default_app_settings(|uri| {
+            calls.push(uri.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, ["ms-settings:defaultapps?registeredAppUser=DalZip"]);
+    }
+
+    #[test]
+    fn windows_settings_falls_back_to_default_apps_and_reports_launch_failure() {
+        let mut calls = Vec::new();
+        open_default_app_settings(|uri| {
+            calls.push(uri.to_owned());
+            if calls.len() == 1 {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                "ms-settings:defaultapps?registeredAppUser=DalZip",
+                "ms-settings:defaultapps"
+            ]
+        );
+        let error = open_default_app_settings(|_| Err(std::io::ErrorKind::PermissionDenied.into()))
+            .unwrap_err();
+        assert!(error.contains("설정 → 앱 → 기본 앱"));
+    }
 
     #[test]
     fn unique_output_avoids_existing_archives() {
