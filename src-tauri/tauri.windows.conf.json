@@ -1,7 +1,7 @@
 {
   "bundle": {
     "resources": {
-      "resources/DalZipShell.dll": "shell/DalZipShell-0.1.8.dll"
+      "resources/DalZipShell.dll": "shell/DalZipShell-0.1.9.dll"
     },
     "windows": {
       "nsis": {
