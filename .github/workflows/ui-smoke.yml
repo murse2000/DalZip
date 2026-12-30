@@ -24,4 +24,5 @@ jobs:
         run: |
           ./scripts/ensure-ci-webview2.ps1
           ./scripts/build-windows-shell.ps1
-      - run: npm run test:smoke
+      - run: npm run test:ui
+      - run: npm run test:smoke -- --standalone

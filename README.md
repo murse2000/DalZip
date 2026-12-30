@@ -123,7 +123,7 @@ bash scripts/build-macos.sh
 
 Windows에서 최초 `npm run check`/`npm test` 전에 `./scripts/build-windows-shell.ps1`로 탐색기 DLL을 생성합니다.
 
-**Windows UI 회귀 검사**는 `npm run test:smoke`로 실행합니다. 별도 앱 ID와 임시 WebView2 프로필로 테스트 빌드를 실행하고, 창 간 설정 동기화와 ZIP·암호 7Z 압축 및 해제를 확인합니다. 환경 변수 `DALZIP_SMOKE_SCREENSHOTS`에 폴더 경로를 지정하면 화면을 저장합니다. PR과 main 푸시, 수동 빌드와 릴리스 빌드에서도 실행합니다.
+**Windows UI 회귀 검사**는 `npm run test:smoke`로 실행합니다. 별도 앱 ID와 임시 WebView2 프로필로 홈·압축 화면, 창 간 설정 동기화와 ZIP·암호 7Z 압축 및 해제를 확인합니다. 환경 변수 `DALZIP_SMOKE_SCREENSHOTS`에 폴더 경로를 지정하면 화면을 저장합니다. PR과 main 푸시, 수동·릴리스 빌드에서는 화면 동작을 Vitest로 검증하고, `npm run test:smoke -- --standalone`으로 실제 진행 창에서 ZIP 생성과 해제, 원본 일치, 자동 종료를 검사합니다.
 
 Windows 네이티브 패키지:
 

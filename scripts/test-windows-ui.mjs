@@ -5,7 +5,6 @@ import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
 import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync} from 'node:fs';
 import {rm} from 'node:fs/promises';
-import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -17,6 +16,7 @@ const identifier = 'com.dalbear.dalzip.smoke.' + randomUUID();
 const config = join(process.env.APPDATA, identifier);
 const local = join(process.env.LOCALAPPDATA, identifier);
 const screenshots = process.env.DALZIP_SMOKE_SCREENSHOTS;
+const standalone = process.argv.includes('--standalone');
 const overrides = {identifier, bundle: {resources: []}};
 // Keep the regular debug executable untouched while sharing Cargo's compiled dependencies.
 const buildDir = resolve(process.env.CARGO_TARGET_DIR || 'src-tauri/target');
@@ -30,6 +30,7 @@ const binary = join(target, 'debug', 'dalzip.exe');
 
 const temp = mkdtempSync(join(tmpdir(), 'dalzip-smoke-'));
 const exe = join(temp, 'dalzip.exe');
+const profile = join(local, 'profile');
 let child;
 let endpoint;
 
@@ -45,6 +46,11 @@ async function until(check, description, timeout = 20000) {
 }
 
 async function pages() {
+    if (!endpoint) {
+        const port = Number(readFileSync(join(profile, 'EBWebView', 'DevToolsActivePort'), 'utf8').split('\n')[0]);
+        assert(Number.isInteger(port) && port > 0 && port < 65536);
+        endpoint = 'http://127.0.0.1:' + port + '/json/list';
+    }
     const response = await fetch(endpoint, {signal: AbortSignal.timeout(2000)});
     return (await response.json()).filter(target => target.type === 'page');
 }
@@ -65,9 +71,8 @@ async function connect(progress = false) {
             const {hostname, pathname} = new URL(url);
             return hostname === 'tauri.localhost' && (progress ? pathname === '/progress.html' : ['/', '/index.html'].includes(pathname));
         });
-    }, progress ? '작업 창' : '기본 창', progress ? 20000 : 60000).catch(error => {
-        throw new Error(diagnostic, {cause: error});
-    });
+    }, progress ? '작업 창' : '기본 창', progress ? 20000 : 60000)
+        .catch(error => { throw new Error(diagnostic, {cause: error}); });
     const ws = new WebSocket(target.webSocketDebuggerUrl);
     await once(ws, 'open', {signal: AbortSignal.timeout(5000)});
     let id = 0;
@@ -113,24 +118,42 @@ async function connect(progress = false) {
     };
 }
 
+// Hosted Windows runs the actual progress webviews without requiring a CDP
+// listener. A successful window must write the result and close itself.
+async function runStandalone(args) {
+    child = spawn(exe, args, {cwd: temp, stdio: 'inherit', windowsHide: true});
+    const [code] = await once(child, 'exit', {signal: AbortSignal.timeout(60000)});
+    assert.equal(code, 0, args[0] + ' 종료 코드');
+}
+
 async function smoke() {
     copyFileSync(binary, exe);
     assert(readFileSync(exe).includes(identifier), '테스트용 앱 ID가 빌드에 포함되지 않았습니다.');
     mkdirSync(config);
     for (const op of ['compress', 'extract']) {
-        writeFileSync(join(config, op + '-settings.json'), JSON.stringify({autoClose: false, openFolder: false}));
+        writeFileSync(join(config, op + '-settings.json'), JSON.stringify({autoClose: standalone, openFolder: false}));
     }
     const big = 'alpha 문서.txt', small = 'z.txt';
     const source = name => join(temp, name);
     writeFileSync(source(big), '한글 텍스트\n'.repeat(400));
     writeFileSync(source(small), 'small');
-    const server = createServer().listen(0, '127.0.0.1');
-    await once(server, 'listening');
-    const {port} = server.address();
-    await new Promise(resolve => server.close(resolve));
-    endpoint = 'http://127.0.0.1:' + port + '/json/list';
-    const env = {...process.env, RUST_BACKTRACE: '1', WEBVIEW2_USER_DATA_FOLDER: source('profile'),
-        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-address=127.0.0.1 --remote-debugging-port=' + port};
+    const zip = source('alpha 문서.zip');
+    if (standalone) {
+        await runStandalone(['--compress', source(big), source(small)]);
+        const prefs = JSON.parse(readFileSync(join(config, 'preferences.json'), 'utf8'));
+        assert(prefs.compressAutoClose && prefs.extractAutoClose && !prefs.compressOpenFolder && !prefs.extractOpenFolder);
+        assert(existsSync(zip));
+        console.log('PASS 기존 설정 이전, 다중 파일 ZIP 생성 및 자동 종료');
+        await runStandalone(['--extract-to', zip]);
+        for (const file of [big, small]) {
+            assert.deepEqual(readFileSync(join(temp, 'alpha 문서', file)), readFileSync(source(file)));
+        }
+        console.log('PASS 이름 폴더에 ZIP 해제, 원본 바이트 일치 및 자동 종료');
+        return;
+    }
+    // Let WebView2 bind an available local port before reading it from its private profile.
+    const env = {...process.env, RUST_BACKTRACE: '1', WEBVIEW2_USER_DATA_FOLDER: profile,
+        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-address=127.0.0.1 --remote-debugging-port=0 --disable-gpu'};
     const options = {env, cwd: temp, windowsHide: true};
     child = spawn(exe, [], {...options, stdio: 'inherit'});
     await once(child, 'spawn');
@@ -138,6 +161,11 @@ async function smoke() {
     const open = (...args) => execFileSync(exe, args, {...options, timeout: 15000});
     const main = await connect();
     await main.wait('.update-banner');
+    await main.wait('.home .drop-zone #open-main');
+    await main.capture('home');
+    await main.click('.home [data-page="create"]');
+    await main.wait('#advanced:not([open])');
+    await main.capture('create');
     await main.click('[data-page="settings"]');
     await main.wait('#compress-open-folder');
     assert.deepEqual(await main.run(() => ['compress', 'extract'].map(op =>
@@ -172,7 +200,6 @@ async function smoke() {
             return [document.querySelector('#open-folder').checked, button.bottom <= innerHeight && button.width > 0];
         }), [false, true], name + ' 완료 창 설정과 닫기 버튼 표시');
     }
-    const zip = source('alpha 문서.zip');
     open('--compress', source(big), source(small));
     const compress = await connect(true);
     await done(compress, 'compress');
@@ -275,6 +302,16 @@ try {
             deadline = setTimeout(() => reject(new Error('앱 UI 검증 제한 시간 초과')), 180000);
         })
     ]);
+} catch (error) {
+    if (process.env.GITHUB_ACTIONS && child?.exitCode === null) {
+        const inspect = "Get-Process -Id " + child.pid +
+            " | Format-List Id,SessionId,MainWindowTitle,Responding; " +
+            "Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Format-Table Id,SessionId,CPU";
+        console.error('Profile:', existsSync(local), 'preferences:', existsSync(join(config, 'preferences.json')));
+        try { execFileSync('pwsh', ['-NoProfile', '-Command', inspect], {stdio: 'inherit', timeout: 10000}); }
+        catch { /* Preserve the original failure. */ }
+    }
+    throw error;
 } finally {
     clearTimeout(deadline);
     if (child?.exitCode === null && child.kill()) await once(child, 'exit', {signal: AbortSignal.timeout(5000)});
